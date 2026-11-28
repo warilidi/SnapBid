@@ -20,6 +20,9 @@ class Journal:
                 url TEXT, created REAL,
                 later_median REAL, later_roi REAL, checked REAL,
                 PRIMARY KEY (uid, price))""")
+        self.db.execute(
+            "CREATE INDEX IF NOT EXISTS idx_signals_pending_outcomes "
+            "ON signals(currency, created) WHERE checked IS NULL")
         self.db.execute("""
             CREATE TABLE IF NOT EXISTS signal_deliveries (
                 user_id INTEGER, uid TEXT, price REAL,

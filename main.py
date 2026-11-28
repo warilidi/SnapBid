@@ -28,6 +28,7 @@ SITE = "https://skinport.com"
 MARKET_ALERT_INTERVAL = 600
 REFRESH = 10 * 60  # лимит API: 8 запросов за 5 минут, нам хватает одного за 10
 CSGOMARKET_SCAN_INTERVAL = 15 * 60
+CSFLOAT_SCAN_INTERVAL = 60
 
 
 async def refresh_prices(book: PriceBook, journal: Journal | None, cfg: Config) -> None:
@@ -430,7 +431,7 @@ async def monitor_csfloat(
                     for u in users
                     if access.market_settings(u.user_id, "csfloat"))
                 initialized = journal.market_baseline_completed("csfloat")
-                delay = 60
+                delay = CSFLOAT_SCAN_INTERVAL
                 try:
                     async for listing in client.listings(session, low, high):
                         if initialized:

@@ -177,6 +177,44 @@ def test_csgomarket_monitor_limits_full_snapshot_frequency(monkeypatch):
     asyncio.run(run())
 
 
+def test_csfloat_monitor_waits_between_successful_scans(monkeypatch):
+    async def run():
+        class Session:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return None
+
+        calls = []
+
+        class Client:
+            def __init__(self, api_key):
+                assert api_key == "test-key"
+
+            async def listings(self, session, low, high):
+                calls.append("scan")
+                if False:
+                    yield None
+
+        async def sleep(delay):
+            calls.append(delay)
+            raise asyncio.CancelledError
+
+        monkeypatch.setattr(main.aiohttp, "ClientSession", lambda **kwargs: Session())
+        monkeypatch.setattr(main, "CSFloatClient", Client)
+        monkeypatch.setattr(main.asyncio, "sleep", sleep)
+        journal, access, _, _, _, _ = setup(
+            Config(admin_id=ADMIN, csfloat_api_key="test-key"))
+        with pytest.raises(asyncio.CancelledError):
+            await main.monitor_csfloat(
+                journal, CaptureNotifier(), access, Stats(), reference_book())
+        assert calls == ["scan", main.CSFLOAT_SCAN_INTERVAL]
+        journal.db.close()
+
+    asyncio.run(run())
+
+
 def test_csgomarket_snapshot_baseline_failures_and_changes(monkeypatch):
     async def run():
         journal, access, _, _, _, _ = setup(Config(admin_id=ADMIN))
