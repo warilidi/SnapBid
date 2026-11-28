@@ -39,6 +39,11 @@ class Journal:
             CREATE TABLE IF NOT EXISTS market_alert_cooldown (
                 user_id INTEGER NOT NULL, provider TEXT NOT NULL, last_claimed REAL NOT NULL,
                 PRIMARY KEY (user_id, provider))""")
+        with self.db:
+            self.db.execute("DROP TABLE IF EXISTS csgomarket_snapshot")
+            self.db.execute("DROP TABLE IF EXISTS csgomarket_snapshot_migration")
+            self.db.execute(
+                "DELETE FROM market_provider_state WHERE provider LIKE 'csgomarket:%'")
         columns = {row[1] for row in self.db.execute("PRAGMA table_info(signals)")}
         for column in ("sale_id", "asset_id"):
             if column not in columns:

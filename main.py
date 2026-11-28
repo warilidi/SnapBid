@@ -27,6 +27,7 @@ API = "https://api.skinport.com/v1/sales/history"
 SITE = "https://skinport.com"
 MARKET_ALERT_INTERVAL = 600
 REFRESH = 10 * 60  # лимит API: 8 запросов за 5 минут, нам хватает одного за 10
+CSGOMARKET_SCAN_INTERVAL = 15 * 60
 
 
 async def refresh_prices(book: PriceBook, journal: Journal | None, cfg: Config) -> None:
@@ -161,6 +162,33 @@ def handle_waxpeer_listing(listing: waxpeer.WaxpeerListing, journal: Journal,
         journal, notifier, access, stats, book)
 
 
+async def process_waxpeer_listing(
+    listing: waxpeer.WaxpeerListing,
+    market_data: waxpeer.WaxpeerMarketData,
+    session: aiohttp.ClientSession,
+    journal: Journal,
+    notifier: Notifier,
+    access: Access,
+    stats: Stats,
+    book: PriceBook,
+) -> None:
+    try:
+        listing = await market_data.enrich_float(session, listing)
+        if listing is None:
+            stats.add("Waxpeer: нет подтверждённого float")
+            return
+        minimum_price = await market_data.minimum_price(session, listing.name)
+        if listing.price > minimum_price:
+            stats.add("Waxpeer: выше минимальной цены площадки")
+            return
+        handle_waxpeer_listing(listing, journal, notifier, access, stats, book)
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        stats.add("Waxpeer: ошибка проверки цены/float")
+        log.warning("Waxpeer validation failed (%s)", type(exc).__name__)
+
+
 def has_market_users(access: Access, provider: str) -> bool:
     return any(not u.paused and (s := access.market_settings(u.user_id, provider))
                and s.enabled for u in access.users())
@@ -168,69 +196,117 @@ def has_market_users(access: Access, provider: str) -> bool:
 
 async def monitor_waxpeer(journal: Journal, notifier: Notifier,
                           access: Access, stats: Stats, book: PriceBook) -> None:
-    task = None
-    try:
-        while True:
-            active = has_market_users(access, "waxpeer")
-            if active and (task is None or task.done()):
-                if task is not None:
+    market_data = waxpeer.WaxpeerMarketData(access.cfg.waxpeer_api_key)
+    timeout = aiohttp.ClientTimeout(total=15)
+    async with aiohttp.ClientSession(timeout=timeout) as session:
+        async def process(listing: waxpeer.WaxpeerListing) -> None:
+            await process_waxpeer_listing(
+                listing, market_data, session, journal, notifier, access, stats, book)
+
+        task = None
+        try:
+            while True:
+                active = has_market_users(access, "waxpeer")
+                if active and (task is None or task.done()):
+                    if task is not None:
+                        await asyncio.gather(task, return_exceptions=True)
+                    task = asyncio.create_task(waxpeer.listen(process))
+                elif not active and task is not None:
+                    task.cancel()
                     await asyncio.gather(task, return_exceptions=True)
-                task = asyncio.create_task(waxpeer.listen(
-                    lambda item: handle_waxpeer_listing(item, journal, notifier, access, stats, book)))
-            elif not active and task is not None:
+                    task = None
+                await asyncio.sleep(5)
+        finally:
+            if task:
                 task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
-                task = None
-            await asyncio.sleep(5)
-    finally:
-        if task:
-            task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
 
 
 async def scan_csgomarket(session: aiohttp.ClientSession, currency: str, journal: Journal,
                           notifier: Notifier, access: Access, stats: Stats, book: PriceBook) -> None:
-    """Compare complete snapshots; do not promote or emit from a failed scan."""
+    """Compare complete exports while retaining only listings that may alert."""
     db = journal.db
     state = f"csgomarket:{currency}"
-    db.execute("CREATE TABLE IF NOT EXISTS csgomarket_snapshot "
-               "(currency TEXT, listing_id TEXT, price REAL NOT NULL, "
-               "PRIMARY KEY (currency, listing_id))")
-    db.execute("CREATE TEMP TABLE IF NOT EXISTS csgomarket_staging "
-               "(listing_id TEXT PRIMARY KEY, name TEXT, price REAL, wear REAL, phase TEXT)")
-    with db:
-        db.execute("DELETE FROM csgomarket_staging")
-    batch = []
-    async for item in csgomarket.listings(session, currency):
-        batch.append((item.item_id, item.name, item.price, item.wear, item.phase))
-        if len(batch) >= 1000:
-            with db:
-                db.executemany("INSERT OR REPLACE INTO csgomarket_staging VALUES (?, ?, ?, ?, ?)", batch)
-            batch.clear()
-            await asyncio.sleep(0)
-    if batch:
+    db.execute("CREATE TABLE IF NOT EXISTS csgomarket_snapshot_migration "
+               "(version INTEGER PRIMARY KEY)")
+    migrated = db.execute(
+        "SELECT 1 FROM csgomarket_snapshot_migration WHERE version = 1").fetchone()
+    if not migrated:
+        # Drop the legacy full-market snapshot to reclaim its pages on small hosts.
         with db:
-            db.executemany("INSERT OR REPLACE INTO csgomarket_staging VALUES (?, ?, ?, ?, ?)", batch)
-    if not db.execute("SELECT 1 FROM csgomarket_staging LIMIT 1").fetchone():
+            db.execute("DROP TABLE IF EXISTS csgomarket_snapshot")
+            db.execute("CREATE TABLE csgomarket_snapshot "
+                       "(currency TEXT, listing_id TEXT, price REAL NOT NULL, "
+                       "PRIMARY KEY (currency, listing_id))")
+            db.execute(
+                "UPDATE market_provider_state SET baseline_completed = 0 "
+                "WHERE provider LIKE 'csgomarket:%'")
+            db.execute("INSERT INTO csgomarket_snapshot_migration VALUES (1)")
+    else:
+        db.execute("CREATE TABLE IF NOT EXISTS csgomarket_snapshot "
+                   "(currency TEXT, listing_id TEXT, price REAL NOT NULL, "
+                   "PRIMARY KEY (currency, listing_id))")
+
+    users = []
+    for user in access.users():
+        if user.paused:
+            continue
+        settings = access.market_settings(user.user_id, "csgomarket")
+        if settings and settings.enabled:
+            users.append((user, settings))
+    if not users:
+        raise ValueError("No active CS:GO Market users")
+    min_price = min(settings.min_price for _, settings in users)
+    max_price = max(settings.max_price for _, settings in users)
+    cfg = access.cfg
+    if not book.is_fresh():
+        raise ValueError("Skinport sales history is not available")
+
+    candidates: dict[str, tuple[str, float, float | None, str | None]] = {}
+    source_count = 0
+    async for item in csgomarket.listings(session, currency):
+        source_count += 1
+        if not min_price <= item.price <= max_price:
+            continue
+        history = book.get(make_key(item.name, item.phase))
+        if (history is None or history.volume_7d < cfg.min_volume_7d
+                or history.volume_30d < cfg.min_volume_30d):
+            continue
+        profit = net_profit(item.price, history.fair, cfg)
+        roi = profit / item.price
+        if profit < cfg.min_profit or not any(
+                settings.min_price <= item.price <= settings.max_price
+                and roi >= user.min_roi
+                and (settings.min_float is None
+                     or item.wear is not None and item.wear >= settings.min_float)
+                and (settings.max_float is None
+                     or item.wear is not None and item.wear <= settings.max_float)
+                for user, settings in users):
+            continue
+        candidates[item.item_id] = (item.name, item.price, item.wear, item.phase)
+
+    if not source_count:
         raise ValueError("Empty CS:GO Market snapshot")
 
-    if journal.market_baseline_completed(state):
-        cursor = db.execute(
-            "SELECT s.listing_id, s.name, s.price, s.wear, s.phase FROM csgomarket_staging s "
-            "LEFT JOIN csgomarket_snapshot old ON old.currency = ? "
-            "AND old.listing_id = s.listing_id "
-            "WHERE old.listing_id IS NULL OR old.price != s.price", (currency,))
-        while rows := cursor.fetchmany(500):
-            for item_id, name, price, wear, phase in rows:
-                item = csgomarket.Listing(item_id, name, price, currency, wear, phase)
-                handle_marketplace_listing(
-                    MarketplaceSignal("CSGOMarket", item_id, name, price, currency, wear, item.url, phase=phase),
-                    journal, notifier, access, stats, book)
-            await asyncio.sleep(0)
+    baseline = journal.market_baseline_completed(state)
+    old_prices = {}
+    if baseline:
+        old_prices = dict(db.execute(
+            "SELECT listing_id, price FROM csgomarket_snapshot WHERE currency = ?",
+            (currency,)))
+        for item_id, (name, price, wear, phase) in candidates.items():
+            if old_prices.get(item_id) == price:
+                continue
+            item = csgomarket.Listing(item_id, name, price, currency, wear, phase)
+            handle_marketplace_listing(
+                MarketplaceSignal("CSGOMarket", item_id, name, price, currency, wear, item.url, phase=phase),
+                journal, notifier, access, stats, book)
+
     with db:
         db.execute("DELETE FROM csgomarket_snapshot WHERE currency = ?", (currency,))
-        db.execute("INSERT INTO csgomarket_snapshot SELECT ?, listing_id, price "
-                   "FROM csgomarket_staging", (currency,))
+        db.executemany(
+            "INSERT INTO csgomarket_snapshot VALUES (?, ?, ?)",
+            [(currency, item_id, item[1]) for item_id, item in candidates.items()])
         db.execute("INSERT INTO market_provider_state (provider, baseline_completed) VALUES (?, 1) "
                    "ON CONFLICT(provider) DO UPDATE SET baseline_completed = 1", (state,))
 
@@ -254,7 +330,7 @@ async def monitor_csgomarket(journal: Journal, notifier: Notifier,
                     journal.db.execute(
                         "UPDATE market_provider_state SET baseline_completed = 0 WHERE provider = ?",
                         (f"csgomarket:{currency}",))
-            await asyncio.sleep(300 if active else 5)
+            await asyncio.sleep(CSGOMARKET_SCAN_INTERVAL if active else 5)
 
 
 def handle_dmarket_listing(
@@ -333,7 +409,12 @@ async def monitor_csfloat(
     journal: Journal, notifier: Notifier, access: Access,
     stats: Stats, book: PriceBook,
 ) -> None:
-    client = CSFloatClient()
+    if not access.cfg.csfloat_api_key:
+        stats.add("CSFloat: требуется CSFLOAT_API_KEY")
+        log.warning("CSFloat disabled: CSFLOAT_API_KEY is not configured")
+        while True:
+            await asyncio.sleep(3600)
+    client = CSFloatClient(access.cfg.csfloat_api_key)
     timeout = aiohttp.ClientTimeout(total=30)
     async with aiohttp.ClientSession(timeout=timeout) as session:
         while True:
@@ -349,6 +430,7 @@ async def monitor_csfloat(
                     for u in users
                     if access.market_settings(u.user_id, "csfloat"))
                 initialized = journal.market_baseline_completed("csfloat")
+                delay = 60
                 try:
                     async for listing in client.listings(session, low, high):
                         if initialized:
@@ -364,7 +446,10 @@ async def monitor_csfloat(
                 except Exception:
                     stats.add("CSFloat: ошибка API")
                     log.exception("CSFloat scan failed")
-            await asyncio.sleep(60 if active else 5)
+                    delay = 300
+            else:
+                delay = 5
+            await asyncio.sleep(delay)
 
 
 def handle_bitskins_listing(
@@ -467,9 +552,7 @@ async def main() -> None:
         raise SystemExit("Заполните TELEGRAM_BOT_TOKEN и ADMIN_ID в файле .env")
     book, journal = PriceBook(), Journal(cfg.db_path)
     access = Access(journal.db, cfg)
-    market_currency = marketplace_currency("csgomarket", cfg)
     usd_book = book if cfg.currency == "USD" else PriceBook()
-    cs_book = usd_book if market_currency == "USD" else book
     bot = Bot(cfg.token)
     notifier = Notifier(bot, access)
     dispatcher = Dispatcher()
@@ -488,7 +571,6 @@ async def main() -> None:
                 tasks.create_task(refresh_prices(usd_book, None, replace(cfg, currency="USD")))
             tasks.create_task(listen(book, journal, notifier, access, cfg, stats))
             tasks.create_task(monitor_waxpeer(journal, notifier, access, stats, usd_book))
-            tasks.create_task(monitor_csgomarket(journal, notifier, access, stats, cs_book))
             tasks.create_task(monitor_csfloat(journal, notifier, access, stats, usd_book))
             tasks.create_task(monitor_bitskins(journal, notifier, access, stats, usd_book))
             tasks.create_task(log_stats(stats))

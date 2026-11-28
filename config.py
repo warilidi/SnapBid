@@ -42,6 +42,8 @@ class Config:
     dmarket_secret_key: str = field(default="", repr=False)
     bitskins_api_key: str = field(default="", repr=False)
     bitskins_api_secret: str = field(default="", repr=False)
+    csfloat_api_key: str = field(default="", repr=False)
+    waxpeer_api_key: str = field(default="", repr=False)
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -73,4 +75,6 @@ class Config:
             dmarket_secret_key=env("DMARKET_SECRET_KEY", ""),
             bitskins_api_key=env("BITSKINS_API_KEY", ""),
             bitskins_api_secret=env("BITSKINS_API_SECRET", ""),
+            csfloat_api_key=env("CSFLOAT_API_KEY", ""),
+            waxpeer_api_key=env("WAXPEER_API_KEY", ""),
         )
