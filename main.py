@@ -97,29 +97,36 @@ def handle_event(event: dict, book: PriceBook, journal: Journal, notifier: Notif
             log.exception("Ошибка обработки лота")
 
 
-def handle_marketplace_listing(
-    signal: MarketplaceSignal, journal: Journal, notifier: Notifier,
-    access: Access, stats: Stats, book: PriceBook | None = None,
-) -> None:
+def _prepare_marketplace_signal(
+    signal: MarketplaceSignal, cfg: Config, stats: Stats, book: PriceBook | None,
+) -> MarketplaceSignal | None:
     provider = signal.provider.lower()
     limited = provider in ("waxpeer", "csgomarket", "bitskins", "csfloat")
     if limited and not signal.url:
         stats.add(f"{signal.provider}: нет ссылки")
-        return
+        return None
     if limited:
-        cfg = access.cfg
         history = book.get(make_key(signal.name, signal.phase)) if book and book.is_fresh() else None
         # Never price an unspecified or unrecognised Doppler phase as a different variant.
         if ("doppler" in signal.name.lower() and not signal.phase
                 or history is None or history.volume_7d < cfg.min_volume_7d
                 or history.volume_30d < cfg.min_volume_30d):
             stats.add(f"{signal.provider}: нет подходящей истории продаж")
-            return
+            return None
         profit = net_profit(signal.price, history.fair, cfg)
         if profit < cfg.min_profit:
             stats.add(f"{signal.provider}: прибыль ниже порога")
-            return
-        signal = replace(signal, fair=history.fair, profit=profit, roi=profit / signal.price)
+            return None
+        return replace(signal, fair=history.fair, profit=profit, roi=profit / signal.price)
+    return signal
+
+
+def _deliver_marketplace_signal(
+    signal: MarketplaceSignal, journal: Journal, notifier: Notifier,
+    access: Access, stats: Stats,
+) -> None:
+    provider = signal.provider.lower()
+    limited = provider in ("waxpeer", "csgomarket", "bitskins", "csfloat")
     matches = []
     for user in access.users():
         if user.paused:
@@ -155,6 +162,15 @@ def handle_marketplace_listing(
         else f"{signal.provider}: повтор или лимит")
 
 
+def handle_marketplace_listing(
+    signal: MarketplaceSignal, journal: Journal, notifier: Notifier,
+    access: Access, stats: Stats, book: PriceBook | None = None,
+) -> None:
+    signal = _prepare_marketplace_signal(signal, access.cfg, stats, book)
+    if signal is not None:
+        _deliver_marketplace_signal(signal, journal, notifier, access, stats)
+
+
 def handle_waxpeer_listing(listing: waxpeer.WaxpeerListing, journal: Journal,
                            notifier: Notifier, access: Access, stats: Stats, book: PriceBook) -> None:
     handle_marketplace_listing(
@@ -178,11 +194,21 @@ async def process_waxpeer_listing(
         if listing is None:
             stats.add("Waxpeer: нет подтверждённого float")
             return
+        signal = _prepare_marketplace_signal(
+            MarketplaceSignal(
+                "Waxpeer", listing.item_id, listing.name, listing.price,
+                "USD", listing.wear, listing.url, phase=listing.phase),
+            access.cfg, stats, book)
+        if signal is None:
+            return
         minimum_price = await market_data.minimum_price(session, listing.name)
+        if minimum_price is None:
+            stats.add("Waxpeer: нет актуальной минимальной цены")
+            return
         if listing.price > minimum_price:
             stats.add("Waxpeer: выше минимальной цены площадки")
             return
-        handle_waxpeer_listing(listing, journal, notifier, access, stats, book)
+        _deliver_marketplace_signal(signal, journal, notifier, access, stats)
     except asyncio.CancelledError:
         raise
     except Exception as exc:

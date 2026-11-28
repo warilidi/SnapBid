@@ -91,12 +91,14 @@ def test_waxpeer_skips_overpriced_listings_and_missing_float():
     async def run():
         journal, access, _, _, _, _ = setup(Config(admin_id=ADMIN))
         notifier, stats = CaptureNotifier(), Stats()
+        minimum_price_calls = []
 
         class MarketData:
             async def enrich_float(self, session, listing):
                 return listing if listing.wear is not None else None
 
             async def minimum_price(self, session, name):
+                minimum_price_calls.append(name)
                 return 8.692
 
         market_data = MarketData()
@@ -106,10 +108,15 @@ def test_waxpeer_skips_overpriced_listings_and_missing_float():
         await main.process_waxpeer_listing(
             WaxpeerListing("2", "AK", 8.00), market_data, None,
             journal, notifier, access, stats, reference_book())
+        await main.process_waxpeer_listing(
+            WaxpeerListing("3", "Unknown", 8.00, .15), market_data, None,
+            journal, notifier, access, stats, reference_book())
 
         assert notifier.sent == []
+        assert minimum_price_calls == ["AK"]
         assert stats.results["Waxpeer: выше минимальной цены площадки"] == 1
         assert stats.results["Waxpeer: нет подтверждённого float"] == 1
+        assert stats.results["Waxpeer: нет подходящей истории продаж"] == 1
         journal.db.close()
 
     asyncio.run(run())

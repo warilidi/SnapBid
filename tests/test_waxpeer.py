@@ -55,11 +55,42 @@ def test_waxpeer_market_data_checks_cheapest_listing_and_enriches_float():
         market_data = WaxpeerMarketData("waxpeer-secret")
         listing = WaxpeerListing("54655214905", "Charm | Baby Karat T", 11.07)
         assert await market_data.minimum_price(session, listing.name) == 8.692
+        assert await market_data.minimum_price(
+            session, "Charm | Baby Karat CT") == 5.681
         enriched = await market_data.enrich_float(session, listing)
         assert enriched == WaxpeerListing(
             "54655214905", "Charm | Baby Karat T", 11.07, .1234)
         assert [call[0] for call in session.calls] == ["get", "post"]
+        assert session.calls[0][2]["params"] == {"game": "csgo"}
         assert session.calls[1][2]["params"] == {"api": "waxpeer-secret"}
+
+    asyncio.run(run())
+
+
+def test_waxpeer_price_feed_failure_is_rate_limited():
+    class Response:
+        status = 503
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return None
+
+    class Session:
+        def __init__(self):
+            self.calls = 0
+
+        def get(self, url, **kwargs):
+            self.calls += 1
+            return Response()
+
+    async def run():
+        session = Session()
+        market_data = WaxpeerMarketData()
+        assert await market_data.minimum_price(session, "AK") is None
+        assert await market_data.minimum_price(session, "AWP") is None
+        assert session.calls == 1
 
     asyncio.run(run())
 

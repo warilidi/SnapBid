@@ -18,6 +18,7 @@ RECONNECT_DELAY = 15
 MAX_RECONNECT_DELAY = 120
 STABLE_CONNECTION_SECONDS = 300
 MIN_PRICE_CACHE_SECONDS = 15
+MIN_PRICE_ERROR_COOLDOWN = 60
 
 
 @dataclass(frozen=True)
@@ -70,39 +71,54 @@ def _wear(value: object) -> float | None:
 class WaxpeerMarketData:
     def __init__(self, api_key: str = "") -> None:
         self.api_key = api_key
-        self._minimum_prices: dict[str, tuple[float, float]] = {}
+        self._minimum_prices: dict[str, float] = {}
+        self._minimum_prices_expires_at = 0.0
+        self._minimum_prices_error_until = 0.0
 
     async def minimum_price(
         self, session: aiohttp.ClientSession, name: str,
-    ) -> float:
+    ) -> float | None:
         now = time.monotonic()
-        cached = self._minimum_prices.get(name)
-        if cached and now - cached[0] < MIN_PRICE_CACHE_SECONDS:
-            return cached[1]
+        if now < self._minimum_prices_error_until:
+            return None
+        if now >= self._minimum_prices_expires_at:
+            try:
+                async with session.get(
+                        f"{API}/prices",
+                        params={"game": "csgo"},
+                        allow_redirects=False) as response:
+                    if response.status >= 400:
+                        raise RuntimeError(
+                            f"Waxpeer prices API returned HTTP {response.status}")
+                    payload = await response.json()
+                items = payload.get("items") if isinstance(payload, dict) else None
+                if (not isinstance(payload, dict)
+                        or payload.get("success") is not True
+                        or not isinstance(items, list)):
+                    raise ValueError("Waxpeer prices API returned an invalid response")
+                prices = {}
+                for item in items:
+                    if not isinstance(item, dict) or not isinstance(item.get("name"), str):
+                        continue
+                    value = item.get("min")
+                    if (isinstance(value, bool) or not isinstance(value, (int, float))
+                            or not math.isfinite(value) or value <= 0):
+                        continue
+                    prices[item["name"]] = float(value) / 1000
+                if not prices:
+                    raise ValueError("Waxpeer prices API returned no valid prices")
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                self._minimum_prices_error_until = (
+                    time.monotonic() + MIN_PRICE_ERROR_COOLDOWN)
+                log.warning("Waxpeer min-price refresh failed (%s)", type(exc).__name__)
+                return None
+            self._minimum_prices = prices
+            self._minimum_prices_expires_at = (
+                time.monotonic() + MIN_PRICE_CACHE_SECONDS)
 
-        async with session.get(
-                f"{API}/prices",
-                params={"game": "csgo", "search": name},
-                allow_redirects=False) as response:
-            if response.status >= 400:
-                raise RuntimeError(
-                    f"Waxpeer prices API returned HTTP {response.status}")
-            payload = await response.json()
-        items = payload.get("items") if isinstance(payload, dict) else None
-        if (not isinstance(payload, dict) or payload.get("success") is not True
-                or not isinstance(items, list)):
-            raise ValueError("Waxpeer prices API returned an invalid response")
-        row = next(
-            (item for item in items
-             if isinstance(item, dict) and item.get("name") == name),
-            None)
-        value = row.get("min") if row else None
-        if (isinstance(value, bool) or not isinstance(value, (int, float))
-                or not math.isfinite(value) or value <= 0):
-            raise ValueError("Waxpeer has no valid minimum listing price for item")
-        price = float(value) / 1000
-        self._minimum_prices[name] = (now, price)
-        return price
+        return self._minimum_prices.get(name)
 
     async def enrich_float(
         self, session: aiohttp.ClientSession, listing: WaxpeerListing,
