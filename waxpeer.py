@@ -15,6 +15,8 @@ log = logging.getLogger("waxpeer")
 SITE = "https://waxpeer.com"
 API = "https://api.waxpeer.com/v1"
 RECONNECT_DELAY = 15
+MAX_RECONNECT_DELAY = 120
+STABLE_CONNECTION_SECONDS = 300
 MIN_PRICE_CACHE_SECONDS = 15
 
 
@@ -142,12 +144,16 @@ async def listen(
     on_listing: Callable[[WaxpeerListing], Awaitable[None] | None],
 ) -> None:
     """Subscribe to new listings; reconnect after a dropped feed."""
+    retry_delay = RECONNECT_DELAY
     while True:
         async with aiohttp.ClientSession() as session:
             client = socketio.AsyncClient(reconnection=False, http_session=session)
+            connected_at = None
 
             @client.event
             async def connect():
+                nonlocal connected_at
+                connected_at = time.monotonic()
                 await client.emit("sub", {"name": "csgo"})
                 log.info("Waxpeer feed connected")
 
@@ -172,11 +178,18 @@ async def listen(
                 wait_task = asyncio.create_task(client.wait())
                 await asyncio.shield(wait_task)
             except asyncio.CancelledError:
-                raise
+                current = asyncio.current_task()
+                if current is not None and current.cancelling():
+                    raise
+                log.warning("Waxpeer feed wait task was cancelled")
             except Exception as exc:
                 log.warning("Waxpeer feed unavailable: %s", exc)
             finally:
                 await client.disconnect()
                 if wait_task:
                     await asyncio.gather(wait_task, return_exceptions=True)
-        await asyncio.sleep(RECONNECT_DELAY)
+        if (connected_at is not None
+                and time.monotonic() - connected_at >= STABLE_CONNECTION_SECONDS):
+            retry_delay = RECONNECT_DELAY
+        await asyncio.sleep(retry_delay)
+        retry_delay = min(retry_delay * 2, MAX_RECONNECT_DELAY)

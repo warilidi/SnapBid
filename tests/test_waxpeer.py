@@ -75,7 +75,12 @@ def test_invalid_listing_is_rejected(changes):
 
 
 def test_feed_subscribes_and_only_dispatches_valid_new_listings(monkeypatch):
-    calls, received = [], []
+    calls, received, delays = [], [], []
+
+    async def sleep(delay):
+        delays.append(delay)
+        if len(delays) == 2:
+            raise asyncio.CancelledError
 
     class Client:
         def __init__(self, **kwargs):
@@ -109,9 +114,14 @@ def test_feed_subscribes_and_only_dispatches_valid_new_listings(monkeypatch):
             calls.append(("disconnect",))
 
     monkeypatch.setattr("waxpeer.socketio.AsyncClient", Client)
+    monkeypatch.setattr("waxpeer.asyncio.sleep", sleep)
     with pytest.raises(asyncio.CancelledError):
         asyncio.run(listen(received.append))
     assert ("connect", "https://waxpeer.com", ["websocket"]) in calls
     assert ("emit", "sub", {"name": "csgo"}) in calls
-    assert calls[-1] == ("disconnect",)
-    assert received == [WaxpeerListing("1", "AK", 12.0)]
+    assert calls.count(("disconnect",)) == 2
+    assert delays == [15, 30]
+    assert received == [
+        WaxpeerListing("1", "AK", 12.0),
+        WaxpeerListing("1", "AK", 12.0),
+    ]
