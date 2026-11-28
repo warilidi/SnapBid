@@ -1,17 +1,21 @@
 """Waxpeer's public CS2 listing feed."""
 import asyncio
+import inspect
 import logging
 import math
 import re
-from dataclasses import dataclass
-from typing import Callable
+import time
+from dataclasses import dataclass, replace
+from typing import Awaitable, Callable
 
 import aiohttp
 import socketio
 
 log = logging.getLogger("waxpeer")
 SITE = "https://waxpeer.com"
+API = "https://api.waxpeer.com/v1"
 RECONNECT_DELAY = 15
+MIN_PRICE_CACHE_SECONDS = 15
 
 
 @dataclass(frozen=True)
@@ -54,7 +58,89 @@ def parse_listing(data: object) -> WaxpeerListing:
                           phase if isinstance(phase, str) and phase else None)
 
 
-async def listen(on_listing: Callable[[WaxpeerListing], None]) -> None:
+def _wear(value: object) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (float, int)):
+        return None
+    result = float(value)
+    return result if math.isfinite(result) and 0 <= result <= 1 else None
+
+
+class WaxpeerMarketData:
+    def __init__(self, api_key: str = "") -> None:
+        self.api_key = api_key
+        self._minimum_prices: dict[str, tuple[float, float]] = {}
+
+    async def minimum_price(
+        self, session: aiohttp.ClientSession, name: str,
+    ) -> float:
+        now = time.monotonic()
+        cached = self._minimum_prices.get(name)
+        if cached and now - cached[0] < MIN_PRICE_CACHE_SECONDS:
+            return cached[1]
+
+        async with session.get(
+                f"{API}/prices",
+                params={"game": "csgo", "search": name},
+                allow_redirects=False) as response:
+            if response.status >= 400:
+                raise RuntimeError(
+                    f"Waxpeer prices API returned HTTP {response.status}")
+            payload = await response.json()
+        items = payload.get("items") if isinstance(payload, dict) else None
+        if (not isinstance(payload, dict) or payload.get("success") is not True
+                or not isinstance(items, list)):
+            raise ValueError("Waxpeer prices API returned an invalid response")
+        row = next(
+            (item for item in items
+             if isinstance(item, dict) and item.get("name") == name),
+            None)
+        value = row.get("min") if row else None
+        if (isinstance(value, bool) or not isinstance(value, (int, float))
+                or not math.isfinite(value) or value <= 0):
+            raise ValueError("Waxpeer has no valid minimum listing price for item")
+        price = float(value) / 1000
+        self._minimum_prices[name] = (now, price)
+        return price
+
+    async def enrich_float(
+        self, session: aiohttp.ClientSession, listing: WaxpeerListing,
+    ) -> WaxpeerListing | None:
+        if listing.wear is not None:
+            return listing
+        if not self.api_key:
+            return None
+        async with session.post(
+                f"{API}/check-availability",
+                params={"api": self.api_key},
+                json={"item_ids": [listing.item_id]},
+                allow_redirects=False) as response:
+            if response.status >= 400:
+                raise RuntimeError(
+                    f"Waxpeer availability API returned HTTP {response.status}")
+            payload = await response.json()
+        items = payload.get("items") if isinstance(payload, dict) else None
+        if (not isinstance(payload, dict) or payload.get("success") is not True
+                or not isinstance(items, list)):
+            raise ValueError("Waxpeer availability API returned an invalid response")
+        item = next(
+            (row for row in items
+             if isinstance(row, dict)
+             and str(row.get("item_id")) == listing.item_id),
+            None)
+        if not item or item.get("name") != listing.name:
+            return None
+        wear = _wear(item.get("float"))
+        price = item.get("price")
+        if (wear is None or isinstance(price, bool)
+                or not isinstance(price, (int, float))
+                or not math.isfinite(price) or price <= 0):
+            return None
+        return replace(listing, price=float(price) / 1000, wear=wear)
+
+
+async def listen(
+    on_listing: Callable[[WaxpeerListing], Awaitable[None] | None],
+) -> None:
     """Subscribe to new listings; reconnect after a dropped feed."""
     while True:
         async with aiohttp.ClientSession() as session:
@@ -73,7 +159,9 @@ async def listen(on_listing: Callable[[WaxpeerListing], None]) -> None:
                     log.warning("Invalid Waxpeer listing event")
                     return
                 try:
-                    on_listing(listing)
+                    result = on_listing(listing)
+                    if inspect.isawaitable(result):
+                        await result
                 except Exception:
                     log.exception("Could not process Waxpeer listing")
 
