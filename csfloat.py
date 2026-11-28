@@ -37,8 +37,7 @@ def parse_listing(item: dict) -> CSFloatListing:
     if isinstance(raw_price, bool):
         raise ValueError("CSFloat listing has an invalid price")
     try:
-        numeric_price = float(raw_price)
-        price = numeric_price / 100 if numeric_price >= 100 else numeric_price
+        price = float(raw_price) / 100
     except (TypeError, ValueError):
         raise ValueError("CSFloat listing has an invalid price")
     if not listing_id or not name or not math.isfinite(price) or price <= 0:
@@ -60,6 +59,11 @@ def parse_listing(item: dict) -> CSFloatListing:
 
 
 class CSFloatClient:
+    def __init__(self, api_key: str) -> None:
+        if not api_key:
+            raise ValueError("CSFloat API key is required")
+        self.api_key = api_key
+
     async def listings(self, session: aiohttp.ClientSession, low: float, high: float):
         params = {
             "limit": str(PAGE_SIZE),
@@ -68,8 +72,13 @@ class CSFloatClient:
             "min_price": str(max(0, math.floor(low * 100))),
             "max_price": str(math.ceil(high * 100)),
         }
-        async with session.get(API, params=params, allow_redirects=False) as response:
-            response.raise_for_status()
+        async with session.get(
+                API,
+                params=params,
+                headers={"Authorization": self.api_key},
+                allow_redirects=False) as response:
+            if response.status >= 400:
+                raise RuntimeError(f"CSFloat API returned HTTP {response.status}")
             payload = await response.json()
         rows = payload.get("data") if isinstance(payload, dict) else payload
         if isinstance(rows, dict):

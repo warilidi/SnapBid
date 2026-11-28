@@ -80,11 +80,14 @@ class Access:
             db.execute(
                 "UPDATE user_market_settings SET enabled = 0 WHERE provider = 'dmarket'")
             for provider in NEW_MARKETPLACES:
+                enabled = int(provider != "csgomarket")
                 db.execute(
                     "INSERT OR IGNORE INTO user_market_settings "
                     "(user_id, provider, enabled, min_price, max_price) "
-                    "SELECT user_id, ?, 1, ?, ? FROM users",
-                    (provider, cfg.min_price, cfg.max_price))
+                    "SELECT user_id, ?, ?, ?, ? FROM users",
+                    (provider, enabled, cfg.min_price, cfg.max_price))
+            db.execute(
+                "UPDATE user_market_settings SET enabled = 0 WHERE provider = 'csgomarket'")
             self._add_user(cfg.admin_id, "admin")
 
     def _add_user(self, user_id: int, name: str) -> None:
@@ -104,10 +107,12 @@ class Access:
             "VALUES (?, 'dmarket', 0, ?, ?)",
             (user_id, c.min_price, c.max_price))
         for provider in NEW_MARKETPLACES:
+            enabled = int(provider != "csgomarket")
             self.db.execute(
                 "INSERT OR IGNORE INTO user_market_settings "
-                "(user_id, provider, enabled, min_price, max_price) VALUES (?, ?, 1, ?, ?)",
-                (user_id, provider, c.min_price, c.max_price))
+                "(user_id, provider, enabled, min_price, max_price) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (user_id, provider, enabled, c.min_price, c.max_price))
 
     def is_admin(self, user_id: int) -> bool:
         return user_id == self.cfg.admin_id
@@ -211,6 +216,8 @@ class Access:
 
     def set_market_enabled(self, user_id: int, provider: str, enabled: bool) -> None:
         self._check_provider(provider)
+        if enabled and provider == "csgomarket":
+            raise ValueError("CS:GO Market временно отключён из-за нагрузки сервера.")
         if enabled and provider == "dmarket":
             raise ValueError(
                 "DMarket отключён: условия площадки ограничивают доступ для пользователей "

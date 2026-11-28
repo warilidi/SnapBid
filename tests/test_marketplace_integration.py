@@ -40,16 +40,24 @@ def test_market_settings_are_independent_and_commands_apply():
         _, access, _, session, say, tap = setup(Config(admin_id=ADMIN))
         assert access.redeem(access.create_invite(), GUEST, "guest")
         assert access.market_settings(ADMIN, "waxpeer").enabled
-        await tap(ADMIN, "markets:toggle:waxpeer")
-        await tap(ADMIN, "markets:toggle:csgomarket")
-        assert not access.market_settings(ADMIN, "waxpeer").enabled
         assert not access.market_settings(ADMIN, "csgomarket").enabled
+        await tap(ADMIN, "markets:toggle:waxpeer")
+        assert not access.market_settings(ADMIN, "waxpeer").enabled
         assert access.market_settings(GUEST, "waxpeer").enabled
+        with pytest.raises(ValueError, match="временно отключён"):
+            access.set_market_enabled(ADMIN, "csgomarket", True)
         await say(ADMIN, "/marketprice waxpeer 10 30")
         await say(ADMIN, "/marketfloat waxpeer 0.1 0.2")
         s = access.market_settings(ADMIN, "waxpeer")
         assert (s.min_price, s.max_price, s.min_float, s.max_float) == (10, 30, .1, .2)
-        assert "USD" in (await tap(ADMIN, "markets:open"))[-1][1]
+        await tap(ADMIN, "markets:open")
+        assert "USD" in session.sent[-1][1]
+        callbacks = {
+            button.callback_data
+            for row in session.markups[-1].inline_keyboard for button in row
+        }
+        assert "markets:toggle:csfloat" in callbacks
+        assert "markets:toggle:csgomarket" not in callbacks
         await say(ADMIN, "/marketfloat waxpeer off")
         assert access.market_settings(ADMIN, "waxpeer").min_float is None
         await say(ADMIN, "/marketprice waxpeer 30 10")
@@ -79,18 +87,103 @@ def test_waxpeer_delivery_is_per_user_and_deduplicated():
     asyncio.run(run())
 
 
+def test_waxpeer_skips_overpriced_listings_and_missing_float():
+    async def run():
+        journal, access, _, _, _, _ = setup(Config(admin_id=ADMIN))
+        notifier, stats = CaptureNotifier(), Stats()
+
+        class MarketData:
+            async def enrich_float(self, session, listing):
+                return listing if listing.wear is not None else None
+
+            async def minimum_price(self, session, name):
+                return 8.692
+
+        market_data = MarketData()
+        await main.process_waxpeer_listing(
+            WaxpeerListing("1", "AK", 11.07, .15), market_data, None,
+            journal, notifier, access, stats, reference_book())
+        await main.process_waxpeer_listing(
+            WaxpeerListing("2", "AK", 8.00), market_data, None,
+            journal, notifier, access, stats, reference_book())
+
+        assert notifier.sent == []
+        assert stats.results["Waxpeer: выше минимальной цены площадки"] == 1
+        assert stats.results["Waxpeer: нет подтверждённого float"] == 1
+        journal.db.close()
+
+    asyncio.run(run())
+
+
 def test_market_selections_survive_restart():
     journal, access, _, _, _, _ = setup(Config(admin_id=ADMIN))
     access.set_market_enabled(ADMIN, "waxpeer", False)
     restarted = Access(journal.db, Config(admin_id=ADMIN))
     assert not restarted.market_settings(ADMIN, "waxpeer").enabled
-    assert restarted.market_settings(ADMIN, "csgomarket").enabled
+    assert not restarted.market_settings(ADMIN, "csgomarket").enabled
+
+
+def test_journal_drops_obsolete_csgomarket_snapshot(tmp_path):
+    from journal import Journal
+
+    path = str(tmp_path / "signals.db")
+    journal = Journal(path)
+    with journal.db:
+        journal.db.execute(
+            "CREATE TABLE csgomarket_snapshot "
+            "(currency TEXT, listing_id TEXT, price REAL NOT NULL, "
+            "PRIMARY KEY (currency, listing_id))")
+        journal.db.execute("INSERT INTO csgomarket_snapshot VALUES ('EUR', 'old', 20)")
+        journal.complete_market_baseline("csgomarket:EUR")
+    journal.db.close()
+
+    restarted = Journal(path)
+    assert restarted.db.execute(
+        "SELECT name FROM sqlite_master WHERE type = 'table' "
+        "AND name = 'csgomarket_snapshot'").fetchone() is None
+    assert not restarted.market_baseline_completed("csgomarket:EUR")
+    restarted.db.close()
+
+
+def test_csgomarket_monitor_limits_full_snapshot_frequency(monkeypatch):
+    async def run():
+        class Session:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return None
+
+        calls = []
+
+        async def scan(*args):
+            calls.append("scan")
+
+        async def sleep(delay):
+            calls.append(delay)
+            raise asyncio.CancelledError
+
+        monkeypatch.setattr(main.aiohttp, "ClientSession", lambda **kwargs: Session())
+        monkeypatch.setattr(main, "has_market_users", lambda *args: True)
+        monkeypatch.setattr(main, "scan_csgomarket", scan)
+        monkeypatch.setattr(main.asyncio, "sleep", sleep)
+        journal, access, _, _, _, _ = setup(Config(admin_id=ADMIN))
+        with pytest.raises(asyncio.CancelledError):
+            await main.monitor_csgomarket(
+                journal, CaptureNotifier(), access, Stats(), reference_book())
+        assert calls == ["scan", main.CSGOMARKET_SCAN_INTERVAL]
+        journal.db.close()
+
+    asyncio.run(run())
 
 
 def test_csgomarket_snapshot_baseline_failures_and_changes(monkeypatch):
     async def run():
         journal, access, _, _, _, _ = setup(Config(admin_id=ADMIN))
-        access.set_market_enabled(ADMIN, "csgomarket", True)
+        with journal.db:
+            journal.db.execute(
+                "UPDATE user_market_settings SET enabled = 1 "
+                "WHERE user_id = ? AND provider = 'csgomarket'", (ADMIN,))
         access.set_market_price(ADMIN, "csgomarket", 10, 100)
         notifier, stats = CaptureNotifier(), Stats()
         samples = [
@@ -121,6 +214,45 @@ def test_csgomarket_snapshot_baseline_failures_and_changes(monkeypatch):
             ("1", 15, "https://market.csgo.com/ru/AK?id=1")]
         await scan_csgomarket(None, "EUR", journal, notifier, access, stats, reference_book())
         assert len(notifier.sent) == 1
+    asyncio.run(run())
+
+
+def test_csgomarket_snapshot_migration_keeps_only_alert_candidates(monkeypatch):
+    async def run():
+        journal, access, _, _, _, _ = setup(Config(admin_id=ADMIN))
+        with journal.db:
+            journal.db.execute(
+                "UPDATE user_market_settings SET enabled = 1 "
+                "WHERE user_id = ? AND provider = 'csgomarket'", (ADMIN,))
+        access.set_market_price(ADMIN, "csgomarket", 10, 100)
+        with journal.db:
+            journal.db.execute(
+                "CREATE TABLE csgomarket_snapshot "
+                "(currency TEXT, listing_id TEXT, price REAL NOT NULL, "
+                "PRIMARY KEY (currency, listing_id))")
+            journal.db.execute(
+                "INSERT INTO csgomarket_snapshot VALUES ('EUR', 'old', 20)")
+            journal.complete_market_baseline("csgomarket:EUR")
+
+        async def feed(session, currency):
+            for item in (
+                csgomarket.Listing("good", "AK", 20, "EUR", .2),
+                csgomarket.Listing("outside-range", "AK", 120, "EUR", .2),
+                csgomarket.Listing("no-history", "Unknown", 20, "EUR", .2),
+                csgomarket.Listing("unprofitable", "AK", 24, "EUR", .2),
+            ):
+                yield item
+
+        monkeypatch.setattr(csgomarket, "listings", feed)
+        notifier, stats, book = CaptureNotifier(), Stats(), reference_book()
+        await scan_csgomarket(None, "EUR", journal, notifier, access, stats, book)
+
+        assert notifier.sent == []
+        assert journal.db.execute(
+            "SELECT listing_id FROM csgomarket_snapshot").fetchall() == [("good",)]
+        assert journal.market_baseline_completed("csgomarket:EUR")
+        journal.db.close()
+
     asyncio.run(run())
 
 
@@ -175,7 +307,8 @@ def test_main_starts_both_market_monitors(monkeypatch):
         monkeypatch.setattr(main, "build_router", lambda *args: None)
         with pytest.raises(ExceptionGroup):
             await main.main()
-        assert {"monitor_waxpeer", "monitor_csgomarket"} <= started
+        assert "monitor_waxpeer" in started
+        assert "monitor_csgomarket" not in started
         with pytest.raises(sqlite3.ProgrammingError):
             journals[0].db.execute("SELECT 1")
     asyncio.run(run())
@@ -200,6 +333,10 @@ def test_alert_limit_is_per_marketplace_and_user_and_missing_links_are_skipped(m
     journal.db.close()
     journal = Journal(path)
     access = Access(journal.db, cfg)
+    with journal.db:
+        journal.db.execute(
+            "UPDATE user_market_settings SET enabled = 1 "
+            "WHERE user_id = ? AND provider = 'csgomarket'", (ADMIN,))
     item = csgomarket.Listing("2", "★ Knife | Doppler", 20, "EUR", .01, "Phase 2")
     signal = MarketplaceSignal("CSGOMarket", item.item_id, item.name, item.price,
                                item.currency, item.wear, item.url, phase=item.phase)

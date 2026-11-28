@@ -2,7 +2,7 @@ import asyncio
 
 import pytest
 
-from waxpeer import WaxpeerListing, listen, parse_listing
+from waxpeer import WaxpeerListing, WaxpeerMarketData, listen, parse_listing
 
 
 def test_parse_waxpeer_listing():
@@ -14,6 +14,54 @@ def test_parse_waxpeer_listing():
         "game": "csgo", "item_id": "1", "name": "AK", "price": 1,
         "float": float("nan"),
     }).wear is None
+
+
+def test_waxpeer_market_data_checks_cheapest_listing_and_enriches_float():
+    class Response:
+        status = 200
+
+        def __init__(self, payload):
+            self.payload = payload
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return None
+
+        async def json(self):
+            return self.payload
+
+    class Session:
+        def __init__(self):
+            self.calls = []
+
+        def get(self, url, **kwargs):
+            self.calls.append(("get", url, kwargs))
+            return Response({"success": True, "items": [
+                {"name": "Charm | Baby Karat CT", "min": 5681},
+                {"name": "Charm | Baby Karat T", "min": 8692},
+            ]})
+
+        def post(self, url, **kwargs):
+            self.calls.append(("post", url, kwargs))
+            return Response({"success": True, "items": [
+                {"item_id": "54655214905", "name": "Charm | Baby Karat T",
+                 "price": 11070, "float": 0.1234},
+            ]})
+
+    async def run():
+        session = Session()
+        market_data = WaxpeerMarketData("waxpeer-secret")
+        listing = WaxpeerListing("54655214905", "Charm | Baby Karat T", 11.07)
+        assert await market_data.minimum_price(session, listing.name) == 8.692
+        enriched = await market_data.enrich_float(session, listing)
+        assert enriched == WaxpeerListing(
+            "54655214905", "Charm | Baby Karat T", 11.07, .1234)
+        assert [call[0] for call in session.calls] == ["get", "post"]
+        assert session.calls[1][2]["params"] == {"api": "waxpeer-secret"}
+
+    asyncio.run(run())
 
 
 @pytest.mark.parametrize("changes", [
