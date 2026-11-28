@@ -19,7 +19,6 @@ from pricing import Signal
 
 log = logging.getLogger("notifier")
 LISTING_HOSTS = {
-    "waxpeer": "waxpeer.com",
     "csgomarket": "market.csgo.com",
     "bitskins": "bitskins.com",
     "csfloat": "csfloat.com",

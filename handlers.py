@@ -21,8 +21,8 @@ HELP = """Команды:
 /status — время работы и статистика
 /roi 12 — минимальная чистая прибыль, %
 /price 5 300 — диапазон цены лота
-/marketprice waxpeer 5 300 — цена для площадки
-/marketfloat waxpeer 0 0.5 — диапазон float для площадки
+/marketprice csfloat 5 300 — цена для площадки
+/marketfloat csfloat 0 0.5 — диапазон float для площадки
 /pause — остановить сигналы
 /resume — включить сигналы"""
 
@@ -80,13 +80,12 @@ def build_router(access: Access, billing: Billing | None = None,
     def marketplace_keyboard(user_id: int) -> InlineKeyboardMarkup:
         return marketplaces_menu(*[
             bool((settings := access.market_settings(user_id, provider)) and settings.enabled)
-            for provider in ("skinport", "waxpeer", "bitskins", "csfloat")
+            for provider in ("skinport", "bitskins", "csfloat")
         ])
 
     def marketplaces_text(user_id: int) -> str:
         lines = ["Выберите площадку:"]
         for provider, name in (
-                ("waxpeer", "Waxpeer"),
                 ("bitskins", "BitSkins"),
                 ("csfloat", "CSFloat")):
             s = access.market_settings(user_id, provider)
@@ -269,7 +268,6 @@ def build_router(access: Access, billing: Billing | None = None,
 
     @router.callback_query(F.data.in_({
         "markets:toggle:skinport", "markets:toggle:dmarket",
-        "markets:toggle:waxpeer",
         "markets:toggle:bitskins", "markets:toggle:csfloat"}))
     async def toggle_market(q: CallbackQuery):
         if not isinstance(q.message, Message) or q.message.chat.type != "private":
@@ -449,13 +447,14 @@ def build_router(access: Access, billing: Billing | None = None,
     async def market_filter(m: Message, command: CommandObject):
         provider, _, args = (command.args or "").strip().partition(" ")
         provider = provider.lower()
-        if (provider == "waxpeer" and command.command == "marketfloat"
+        providers = ("bitskins", "csfloat")
+        if (provider in providers and command.command == "marketfloat"
                 and args.strip().lower() == "off"):
             access.clear_market_float(m.from_user.id, provider)
             return await m.answer(f"{provider}: фильтр float выключен")
         values = numbers(args, 2)
-        if provider != "waxpeer" or not values or values[0] >= values[1]:
-            return await m.answer(f"Пример: /{command.command} waxpeer "
+        if provider not in providers or not values or values[0] >= values[1]:
+            return await m.answer(f"Пример: /{command.command} csfloat "
                                   + ("5 300" if command.command == "marketprice" else "0 0.5"))
         try:
             if command.command == "marketprice":

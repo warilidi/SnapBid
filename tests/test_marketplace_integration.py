@@ -7,12 +7,11 @@ import csgomarket
 import main
 from access import Access
 from config import Config
-from main import handle_marketplace_listing, handle_waxpeer_listing, scan_csgomarket
+from main import handle_marketplace_listing, scan_csgomarket
 from notifier import ListingPage, MarketplaceSignal, Notifier
 from pricing import PriceBook
 from stats import Stats
 from test_access import ADMIN, GUEST, setup
-from waxpeer import WaxpeerListing
 
 
 def reference_book():
@@ -39,16 +38,16 @@ def test_market_settings_are_independent_and_commands_apply():
     async def run():
         _, access, _, session, say, tap = setup(Config(admin_id=ADMIN))
         assert access.redeem(access.create_invite(), GUEST, "guest")
-        assert access.market_settings(ADMIN, "waxpeer").enabled
+        assert access.market_settings(ADMIN, "csfloat").enabled
         assert not access.market_settings(ADMIN, "csgomarket").enabled
-        await tap(ADMIN, "markets:toggle:waxpeer")
-        assert not access.market_settings(ADMIN, "waxpeer").enabled
-        assert access.market_settings(GUEST, "waxpeer").enabled
+        await tap(ADMIN, "markets:toggle:csfloat")
+        assert not access.market_settings(ADMIN, "csfloat").enabled
+        assert access.market_settings(GUEST, "csfloat").enabled
         with pytest.raises(ValueError, match="временно отключён"):
             access.set_market_enabled(ADMIN, "csgomarket", True)
-        await say(ADMIN, "/marketprice waxpeer 10 30")
-        await say(ADMIN, "/marketfloat waxpeer 0.1 0.2")
-        s = access.market_settings(ADMIN, "waxpeer")
+        await say(ADMIN, "/marketprice csfloat 10 30")
+        await say(ADMIN, "/marketfloat csfloat 0.1 0.2")
+        s = access.market_settings(ADMIN, "csfloat")
         assert (s.min_price, s.max_price, s.min_float, s.max_float) == (10, 30, .1, .2)
         await tap(ADMIN, "markets:open")
         assert "USD" in session.sent[-1][1]
@@ -58,75 +57,42 @@ def test_market_settings_are_independent_and_commands_apply():
         }
         assert "markets:toggle:csfloat" in callbacks
         assert "markets:toggle:csgomarket" not in callbacks
-        await say(ADMIN, "/marketfloat waxpeer off")
-        assert access.market_settings(ADMIN, "waxpeer").min_float is None
-        await say(ADMIN, "/marketprice waxpeer 30 10")
-        assert access.market_settings(ADMIN, "waxpeer").min_price == 10
-        await tap(333, "markets:toggle:waxpeer")
+        await say(ADMIN, "/marketfloat csfloat off")
+        assert access.market_settings(ADMIN, "csfloat").min_float is None
+        await say(ADMIN, "/marketprice csfloat 30 10")
+        assert access.market_settings(ADMIN, "csfloat").min_price == 10
+        await tap(333, "markets:toggle:csfloat")
         assert session.answers[-1] == "Доступ закрыт."
     asyncio.run(run())
 
 
-def test_waxpeer_delivery_is_per_user_and_deduplicated():
+def test_marketplace_delivery_is_per_user_and_deduplicated():
     async def run():
         journal, access, bot, session, _, _ = setup(Config(admin_id=ADMIN))
         access.redeem(access.create_invite(), GUEST, "guest")
-        access.set_market_enabled(GUEST, "waxpeer", False)
-        access.set_market_enabled(ADMIN, "waxpeer", True)
+        access.set_market_enabled(GUEST, "csfloat", False)
+        access.set_market_enabled(ADMIN, "csfloat", True)
         notifier, stats = CaptureNotifier(), Stats()
-        item = WaxpeerListing("123", "AK", 12, .15)
-        handle_waxpeer_listing(item, journal, notifier, access, stats, reference_book())
-        access.set_market_enabled(GUEST, "waxpeer", True)
-        handle_waxpeer_listing(item, journal, notifier, access, stats, reference_book())
-        handle_waxpeer_listing(item, journal, notifier, access, stats, reference_book())
+        signal = MarketplaceSignal(
+            "CSFloat", "123", "AK", 12, "USD", .15,
+            "https://csfloat.com/item/123?id=123")
+        handle_marketplace_listing(signal, journal, notifier, access, stats, reference_book())
+        access.set_market_enabled(GUEST, "csfloat", True)
+        handle_marketplace_listing(signal, journal, notifier, access, stats, reference_book())
+        handle_marketplace_listing(signal, journal, notifier, access, stats, reference_book())
         assert [uid for uid, _ in notifier.sent] == [ADMIN, GUEST]
-        assert all(s.url == "https://waxpeer.com/ak/item?id=123" and s.currency == "USD"
+        assert all(s.url == "https://csfloat.com/item/123?id=123" and s.currency == "USD"
                    for _, s in notifier.sent)
         await Notifier(bot, access).send(ADMIN, notifier.sent[0][1])
         assert session.markups[-1].inline_keyboard[0][0].url == notifier.sent[0][1].url
     asyncio.run(run())
 
 
-def test_waxpeer_skips_overpriced_listings_and_missing_float():
-    async def run():
-        journal, access, _, _, _, _ = setup(Config(admin_id=ADMIN))
-        notifier, stats = CaptureNotifier(), Stats()
-        minimum_price_calls = []
-
-        class MarketData:
-            async def enrich_float(self, session, listing):
-                return listing if listing.wear is not None else None
-
-            async def minimum_price(self, session, name):
-                minimum_price_calls.append(name)
-                return 8.692
-
-        market_data = MarketData()
-        await main.process_waxpeer_listing(
-            WaxpeerListing("1", "AK", 11.07, .15), market_data, None,
-            journal, notifier, access, stats, reference_book())
-        await main.process_waxpeer_listing(
-            WaxpeerListing("2", "AK", 8.00), market_data, None,
-            journal, notifier, access, stats, reference_book())
-        await main.process_waxpeer_listing(
-            WaxpeerListing("3", "Unknown", 8.00, .15), market_data, None,
-            journal, notifier, access, stats, reference_book())
-
-        assert notifier.sent == []
-        assert minimum_price_calls == ["AK"]
-        assert stats.results["Waxpeer: выше минимальной цены площадки"] == 1
-        assert stats.results["Waxpeer: нет подтверждённого float"] == 1
-        assert stats.results["Waxpeer: нет подходящей истории продаж"] == 1
-        journal.db.close()
-
-    asyncio.run(run())
-
-
 def test_market_selections_survive_restart():
     journal, access, _, _, _, _ = setup(Config(admin_id=ADMIN))
-    access.set_market_enabled(ADMIN, "waxpeer", False)
+    access.set_market_enabled(ADMIN, "csfloat", False)
     restarted = Access(journal.db, Config(admin_id=ADMIN))
-    assert not restarted.market_settings(ADMIN, "waxpeer").enabled
+    assert not restarted.market_settings(ADMIN, "csfloat").enabled
     assert not restarted.market_settings(ADMIN, "csgomarket").enabled
 
 
@@ -341,7 +307,8 @@ def test_main_starts_both_market_monitors(monkeypatch):
                 await asyncio.sleep(0)
                 raise RuntimeError("stop test")
 
-        for name in ("refresh_prices", "listen", "log_stats", "monitor_waxpeer", "monitor_csgomarket"):
+        for name in ("refresh_prices", "listen", "log_stats", "monitor_csfloat",
+                     "monitor_bitskins", "monitor_csgomarket"):
             monkeypatch.setattr(main, name, worker(name))
         monkeypatch.setattr(main.Config, "from_env", lambda: Config(
             token="1:test", admin_id=ADMIN, db_path=":memory:", stars_price=0))
@@ -352,7 +319,8 @@ def test_main_starts_both_market_monitors(monkeypatch):
         monkeypatch.setattr(main, "build_router", lambda *args: None)
         with pytest.raises(ExceptionGroup):
             await main.main()
-        assert "monitor_waxpeer" in started
+        assert "monitor_csfloat" in started
+        assert "monitor_bitskins" in started
         assert "monitor_csgomarket" not in started
         with pytest.raises(sqlite3.ProgrammingError):
             journals[0].db.execute("SELECT 1")
@@ -372,9 +340,10 @@ def test_alert_limit_is_per_marketplace_and_user_and_missing_links_are_skipped(m
     def deliver(signal):
         handle_marketplace_listing(signal, journal, notifier, access, stats, reference_book())
 
-    deliver(MarketplaceSignal("Waxpeer", "1", "AK", 10, "USD"))
+    deliver(MarketplaceSignal("CSFloat", "1", "AK", 10, "USD"))
     assert not notifier.sent
-    handle_waxpeer_listing(WaxpeerListing("1", "AK", 10), journal, notifier, access, stats, reference_book())
+    deliver(MarketplaceSignal(
+        "CSFloat", "1", "AK", 10, "USD", url="https://csfloat.com/item/1?id=1"))
     journal.db.close()
     journal = Journal(path)
     access = Access(journal.db, cfg)
@@ -388,18 +357,17 @@ def test_alert_limit_is_per_marketplace_and_user_and_missing_links_are_skipped(m
     assert item.url == (
         "https://market.csgo.com/ru/%E2%98%85%20Knife%20%7C%20Doppler?id=2&phase-product=Phase+2")
     deliver(signal)
-    other = WaxpeerListing("3", "AK", 12)
+    other = MarketplaceSignal(
+        "CSFloat", "3", "AK", 12, "USD", url="https://csfloat.com/item/3?id=3")
     now[0] += 599
-    handle_waxpeer_listing(other, journal, notifier, access, stats, reference_book())
+    deliver(other)
     assert [s.listing_id for _, s in notifier.sent] == ["1", "2"]
     now[0] += 1
-    handle_waxpeer_listing(other, journal, notifier, access, stats, reference_book())
+    deliver(other)
     assert [s.listing_id for _, s in notifier.sent] == ["1", "2", "3"]
     journal.db.close()
 
 @pytest.mark.parametrize(("signal", "body"), [
-    (MarketplaceSignal("Waxpeer", "12", "AK", 10, "USD"),
-     '<script type="application/ld+json">{"@type":"Product","sku":"12","name":"AK"}</script>'),
     (MarketplaceSignal("CSGOMarket", "12", "AK & More", 10, "USD"),
      '<span data-id="12" data-hash="AK &amp; More">AK &amp; More</span>'),
 ])
@@ -419,11 +387,15 @@ def test_market_filters_by_roi_and_requires_fresh_reference_prices():
     notifier, stats = CaptureNotifier(), Stats()
     book = reference_book()
     # Net resale value: 25 * 0.92 = 23; ROI at 20 is 15%.
-    item = WaxpeerListing("1", "AK", 20)
-    handle_waxpeer_listing(item, journal, notifier, access, stats, PriceBook())
-    handle_waxpeer_listing(WaxpeerListing("2", "AK", 22), journal, notifier, access, stats, book)
+    item = MarketplaceSignal(
+        "CSFloat", "1", "AK", 20, "USD", url="https://csfloat.com/item/1?id=1")
+    handle_marketplace_listing(item, journal, notifier, access, stats, PriceBook())
+    handle_marketplace_listing(
+        MarketplaceSignal("CSFloat", "2", "AK", 22, "USD",
+                          url="https://csfloat.com/item/2?id=2"),
+        journal, notifier, access, stats, book)
     assert not notifier.sent
-    handle_waxpeer_listing(item, journal, notifier, access, stats, book)
+    handle_marketplace_listing(item, journal, notifier, access, stats, book)
     assert [uid for uid, _ in notifier.sent] == [ADMIN]
     assert notifier.sent[0][1].roi == pytest.approx(.15)
     journal.db.close()
@@ -439,14 +411,14 @@ def test_telegram_worker_only_sends_confirmed_listing(monkeypatch):
 
         monkeypatch.setattr("notifier.confirms_listing", verify)
         for listing_id in ("11", "22"):
-            item = WaxpeerListing(listing_id, "AK", 10)
-            notifier.push(ADMIN, MarketplaceSignal("Waxpeer", listing_id, item.name,
-                                                   item.price, "USD", url=item.url))
+            notifier.push(ADMIN, MarketplaceSignal(
+                "CSFloat", listing_id, "AK", 10, "USD",
+                url=f"https://csfloat.com/item/{listing_id}?id={listing_id}"))
         try:
             await asyncio.wait_for(notifier.queues[ADMIN].join(), 2)
             assert len(session.sent) == 1
             button = session.markups[-1].inline_keyboard[0][0]
-            assert button.url == "https://waxpeer.com/ak/item?id=22"
+            assert button.url == "https://csfloat.com/item/22?id=22"
         finally:
             await notifier.close()
             journal.db.close()

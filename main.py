@@ -20,7 +20,6 @@ from notifier import MarketplaceSignal, Notifier
 from pricing import PriceBook, check, evaluate, make_key, net_profit
 from stars import Stars, build_stars_router
 from stats import Stats
-import waxpeer
 
 log = logging.getLogger("skinarb")
 API = "https://api.skinport.com/v1/sales/history"
@@ -101,7 +100,7 @@ def _prepare_marketplace_signal(
     signal: MarketplaceSignal, cfg: Config, stats: Stats, book: PriceBook | None,
 ) -> MarketplaceSignal | None:
     provider = signal.provider.lower()
-    limited = provider in ("waxpeer", "csgomarket", "bitskins", "csfloat")
+    limited = provider in ("csgomarket", "bitskins", "csfloat")
     if limited and not signal.url:
         stats.add(f"{signal.provider}: нет ссылки")
         return None
@@ -126,7 +125,7 @@ def _deliver_marketplace_signal(
     access: Access, stats: Stats,
 ) -> None:
     provider = signal.provider.lower()
-    limited = provider in ("waxpeer", "csgomarket", "bitskins", "csfloat")
+    limited = provider in ("csgomarket", "bitskins", "csfloat")
     matches = []
     for user in access.users():
         if user.paused:
@@ -171,82 +170,9 @@ def handle_marketplace_listing(
         _deliver_marketplace_signal(signal, journal, notifier, access, stats)
 
 
-def handle_waxpeer_listing(listing: waxpeer.WaxpeerListing, journal: Journal,
-                           notifier: Notifier, access: Access, stats: Stats, book: PriceBook) -> None:
-    handle_marketplace_listing(
-        MarketplaceSignal("Waxpeer", listing.item_id, listing.name, listing.price,
-                          "USD", listing.wear, listing.url, phase=listing.phase),
-        journal, notifier, access, stats, book)
-
-
-async def process_waxpeer_listing(
-    listing: waxpeer.WaxpeerListing,
-    market_data: waxpeer.WaxpeerMarketData,
-    session: aiohttp.ClientSession,
-    journal: Journal,
-    notifier: Notifier,
-    access: Access,
-    stats: Stats,
-    book: PriceBook,
-) -> None:
-    try:
-        listing = await market_data.enrich_float(session, listing)
-        if listing is None:
-            stats.add("Waxpeer: нет подтверждённого float")
-            return
-        signal = _prepare_marketplace_signal(
-            MarketplaceSignal(
-                "Waxpeer", listing.item_id, listing.name, listing.price,
-                "USD", listing.wear, listing.url, phase=listing.phase),
-            access.cfg, stats, book)
-        if signal is None:
-            return
-        minimum_price = await market_data.minimum_price(session, listing.name)
-        if minimum_price is None:
-            stats.add("Waxpeer: нет актуальной минимальной цены")
-            return
-        if listing.price > minimum_price:
-            stats.add("Waxpeer: выше минимальной цены площадки")
-            return
-        _deliver_marketplace_signal(signal, journal, notifier, access, stats)
-    except asyncio.CancelledError:
-        raise
-    except Exception as exc:
-        stats.add("Waxpeer: ошибка проверки цены/float")
-        log.warning("Waxpeer validation failed (%s)", type(exc).__name__)
-
-
 def has_market_users(access: Access, provider: str) -> bool:
     return any(not u.paused and (s := access.market_settings(u.user_id, provider))
                and s.enabled for u in access.users())
-
-
-async def monitor_waxpeer(journal: Journal, notifier: Notifier,
-                          access: Access, stats: Stats, book: PriceBook) -> None:
-    market_data = waxpeer.WaxpeerMarketData(access.cfg.waxpeer_api_key)
-    timeout = aiohttp.ClientTimeout(total=15)
-    async with aiohttp.ClientSession(timeout=timeout) as session:
-        async def process(listing: waxpeer.WaxpeerListing) -> None:
-            await process_waxpeer_listing(
-                listing, market_data, session, journal, notifier, access, stats, book)
-
-        task = None
-        try:
-            while True:
-                active = has_market_users(access, "waxpeer")
-                if active and (task is None or task.done()):
-                    if task is not None:
-                        await asyncio.gather(task, return_exceptions=True)
-                    task = asyncio.create_task(waxpeer.listen(process))
-                elif not active and task is not None:
-                    task.cancel()
-                    await asyncio.gather(task, return_exceptions=True)
-                    task = None
-                await asyncio.sleep(5)
-        finally:
-            if task:
-                task.cancel()
-                await asyncio.gather(task, return_exceptions=True)
 
 
 async def scan_csgomarket(session: aiohttp.ClientSession, currency: str, journal: Journal,
@@ -597,7 +523,6 @@ async def main() -> None:
             if usd_book is not book:
                 tasks.create_task(refresh_prices(usd_book, None, replace(cfg, currency="USD")))
             tasks.create_task(listen(book, journal, notifier, access, cfg, stats))
-            tasks.create_task(monitor_waxpeer(journal, notifier, access, stats, usd_book))
             tasks.create_task(monitor_csfloat(journal, notifier, access, stats, usd_book))
             tasks.create_task(monitor_bitskins(journal, notifier, access, stats, usd_book))
             tasks.create_task(log_stats(stats))
