@@ -7,8 +7,9 @@ import csgomarket
 import main
 from access import Access
 from config import Config
+from csfloat import CSFloatListing
 from main import handle_marketplace_listing, scan_csgomarket
-from notifier import ListingPage, MarketplaceSignal, Notifier
+from notifier import ListingPage, MarketplaceSignal, Notifier, confirms_listing
 from pricing import PriceBook
 from stats import Stats
 from test_access import ADMIN, GUEST, setup
@@ -403,10 +404,12 @@ def test_market_filters_by_roi_and_requires_fresh_reference_prices():
 
 def test_telegram_worker_only_sends_confirmed_listing(monkeypatch):
     async def run():
-        journal, access, bot, session, _, _ = setup(Config(admin_id=ADMIN))
+        journal, access, bot, session, _, _ = setup(
+            Config(admin_id=ADMIN, csfloat_api_key="test-key"))
         notifier = Notifier(bot, access, pause=0)
 
-        async def verify(signal):
+        async def verify(signal, api_key):
+            assert api_key == "test-key"
             return signal.listing_id == "22"
 
         monkeypatch.setattr("notifier.confirms_listing", verify)
@@ -423,3 +426,16 @@ def test_telegram_worker_only_sends_confirmed_listing(monkeypatch):
             await notifier.close()
             journal.db.close()
     asyncio.run(run())
+
+
+def test_csfloat_confirmation_uses_api_instead_of_spa_html(monkeypatch):
+    signal = MarketplaceSignal(
+        "CSFloat", "123", "AK", 10, "USD",
+        url="https://csfloat.com/item/123?id=123")
+
+    async def listing(self, session, listing_id):
+        assert listing_id == "123"
+        return CSFloatListing("123", "AK", 10, None, signal.url)
+
+    monkeypatch.setattr("notifier.CSFloatClient.listing", listing)
+    assert asyncio.run(confirms_listing(signal, "secret"))

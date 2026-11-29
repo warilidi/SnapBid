@@ -15,6 +15,7 @@ from aiogram.exceptions import TelegramRetryAfter
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
 from access import Access
+from csfloat import CSFloatClient
 from pricing import Signal
 
 log = logging.getLogger("notifier")
@@ -118,7 +119,7 @@ class ListingPage(HTMLParser):
             self.matched = True
 
 
-async def confirms_listing(signal: MarketplaceSignal) -> bool:
+async def confirms_listing(signal: MarketplaceSignal, api_key: str = "") -> bool:
     provider = signal.provider.lower()
     if not signal.url:
         return False
@@ -128,6 +129,9 @@ async def confirms_listing(signal: MarketplaceSignal) -> bool:
         return False
     timeout = aiohttp.ClientTimeout(total=6)
     async with aiohttp.ClientSession(timeout=timeout) as session:
+        if provider == "csfloat" and api_key:
+            listing = await CSFloatClient(api_key).listing(session, signal.listing_id)
+            return listing is not None and listing.name == signal.name
         async with session.get(signal.url, allow_redirects=False) as response:
             if response.status != 200:
                 return False
@@ -196,8 +200,12 @@ class Notifier:
         if not self._deliverable(user_id, signal) or loop.time() - created > 60:
             return
         if isinstance(signal, MarketplaceSignal) and signal.provider.lower() in LISTING_HOSTS:
-            if not await confirms_listing(signal):
-                log.info("%s: страница не подтвердила лот %s", signal.provider, signal.listing_id)
+            api_key = (self.access.cfg.csfloat_api_key
+                       if signal.provider.lower() == "csfloat" else "")
+            confirmed = (await confirms_listing(signal, api_key) if api_key
+                         else await confirms_listing(signal))
+            if not confirmed:
+                log.info("%s: лот не подтверждён %s", signal.provider, signal.listing_id)
                 return
             if not self._deliverable(user_id, signal) or loop.time() - created > 60:
                 return

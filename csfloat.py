@@ -2,6 +2,7 @@
 import asyncio
 import math
 from dataclasses import dataclass
+from urllib.parse import quote
 
 import aiohttp
 
@@ -63,6 +64,26 @@ class CSFloatClient:
         if not api_key:
             raise ValueError("CSFloat API key is required")
         self.api_key = api_key
+
+    async def listing(self, session: aiohttp.ClientSession,
+                      listing_id: str) -> CSFloatListing | None:
+        async with session.get(
+                f"{API}/{quote(listing_id, safe='')}",
+                headers={"Authorization": self.api_key},
+                allow_redirects=False) as response:
+            if response.status == 404:
+                return None
+            if response.status >= 400:
+                raise RuntimeError(f"CSFloat API returned HTTP {response.status}")
+            payload = await response.json()
+        if not isinstance(payload, dict):
+            raise ValueError("CSFloat API returned an invalid listing response")
+        if payload.get("state") != "listed":
+            return None
+        listing = parse_listing(payload)
+        if listing.listing_id != listing_id:
+            raise ValueError("CSFloat API returned a different listing")
+        return listing
 
     async def listings(self, session: aiohttp.ClientSession, low: float, high: float):
         params = {
