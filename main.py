@@ -6,6 +6,8 @@ from dataclasses import replace
 import aiohttp
 import socketio
 from aiogram import Bot, Dispatcher
+from aiogram.client.default import DefaultBotProperties
+from aiogram.enums import ParseMode
 
 from access import Access, marketplace_currency
 from billing import Billing, CryptoPay
@@ -527,7 +529,10 @@ async def main() -> None:
     access = Access(journal.db, cfg)
     usd_book = book if cfg.currency == "USD" else PriceBook()
     csfloat_book = CSFloatPriceBook()
-    bot = Bot(cfg.token)
+    bot = Bot(
+        cfg.token,
+        default_options=DefaultBotProperties(parse_mode=ParseMode.HTML),
+    )
     notifier = Notifier(bot, access)
     dispatcher = Dispatcher()
     billing = None
