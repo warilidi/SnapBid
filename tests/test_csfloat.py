@@ -78,8 +78,86 @@ def test_csfloat_single_listing_checks_state_and_identity():
 
         assert await client.listing(
             Session(item | {"state": "sold"}), "listing-1") is None
+        assert await client.listing(
+            Session(item | {"type": "auction"}), "listing-1") is None
         assert await client.listing(Session({}, status=404), "listing-1") is None
         with pytest.raises(ValueError, match="different listing"):
             await client.listing(Session(item | {"id": "other"}), "listing-1")
+
+    asyncio.run(run())
+
+
+class PagedSession:
+    def __init__(self, pages):
+        self.pages = list(pages)
+        self.requests = []
+
+    def get(self, url, **kwargs):
+        kwargs["params"] = dict(kwargs["params"])
+        self.requests.append((url, kwargs))
+        return Response(self.pages.pop(0))
+
+
+def item(listing_id, **extra):
+    return {"id": listing_id, "state": "listed", "type": "buy_now", "price": 99,
+            "item": {"market_hash_name": "AK | Test", "float_value": 0.15}} | extra
+
+
+def test_csfloat_listings_follow_cursors_and_deduplicate():
+    async def run():
+        session = PagedSession([
+            {"data": [item("1")], "cursor": "next-1"},
+            {"data": [item("1"), item("2")], "cursor": "next-2"},
+            {"data": [item("3")], "cursor": "next-2"},
+        ])
+        listings = [
+            listing async for listing in
+            CSFloatClient("secret").listings(session, 1, 50, sort_by="best_deal")
+        ]
+        assert [listing.listing_id for listing in listings] == ["1", "2", "3"]
+        assert len(session.requests) == 3
+        first, second, third = [request["params"] for _, request in session.requests]
+        assert first["sort_by"] == "best_deal"
+        assert first["type"] == "buy_now"
+        assert "cursor" not in first and "page" not in first
+        assert second["cursor"] == "next-1"
+        assert third["cursor"] == "next-2"
+
+    asyncio.run(run())
+
+
+def test_csfloat_listings_respects_page_limit():
+    async def run():
+        session = PagedSession([
+            {"data": [item("1")], "cursor": "next-1"},
+            {"data": [item("2")], "cursor": "next-2"},
+        ])
+        listings = [
+            listing async for listing in
+            CSFloatClient("secret").listings(session, 1, 50, max_pages=2)
+        ]
+        assert [listing.listing_id for listing in listings] == ["1", "2"]
+        assert len(session.requests) == 2
+        with pytest.raises(ValueError, match="positive"):
+            [listing async for listing in
+             CSFloatClient("secret").listings(session, 1, 50, max_pages=0)]
+
+    asyncio.run(run())
+
+
+def test_csfloat_listings_filter_state_type_and_parse_phase():
+    async def run():
+        session = PagedSession([{"data": [
+            item("sold", state="sold"),
+            item("auction", type="auction"),
+            item("doppler", item={"market_hash_name": "★ Knife | Doppler",
+                                  "float_value": 0.01, "phase": "Phase 2"}),
+        ]}])
+        listings = [
+            listing async for listing in CSFloatClient("secret").listings(session, 1, 50)
+        ]
+        assert listings == [CSFloatListing(
+            "doppler", "★ Knife | Doppler", 0.99, 0.01,
+            "https://csfloat.com/item/doppler?id=doppler", "Phase 2")]
 
     asyncio.run(run())

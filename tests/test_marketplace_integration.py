@@ -8,7 +8,7 @@ import main
 from access import Access
 from config import Config
 from csfloat import CSFloatListing
-from main import handle_marketplace_listing, scan_csgomarket
+from main import handle_csfloat_listing, handle_marketplace_listing, scan_csgomarket
 from notifier import ListingPage, MarketplaceSignal, Notifier, confirms_listing
 from pricing import PriceBook
 from stats import Stats
@@ -166,8 +166,8 @@ def test_csfloat_monitor_waits_between_successful_scans(monkeypatch):
             def __init__(self, api_key):
                 assert api_key == "test-key"
 
-            async def listings(self, session, low, high):
-                calls.append("scan")
+            async def listings(self, session, low, high, *, max_pages, sort_by):
+                calls.append((sort_by, max_pages))
                 if False:
                     yield None
 
@@ -183,7 +183,9 @@ def test_csfloat_monitor_waits_between_successful_scans(monkeypatch):
         with pytest.raises(asyncio.CancelledError):
             await main.monitor_csfloat(
                 journal, CaptureNotifier(), access, Stats(), reference_book())
-        assert calls == ["scan", main.CSFLOAT_SCAN_INTERVAL]
+        assert calls == [("most_recent", main.CSFLOAT_SCAN_PAGES),
+                         ("best_deal", main.CSFLOAT_SCAN_PAGES),
+                         main.CSFLOAT_SCAN_INTERVAL]
         journal.db.close()
 
     asyncio.run(run())
@@ -399,6 +401,21 @@ def test_market_filters_by_roi_and_requires_fresh_reference_prices():
     handle_marketplace_listing(item, journal, notifier, access, stats, book)
     assert [uid for uid, _ in notifier.sent] == [ADMIN]
     assert notifier.sent[0][1].roi == pytest.approx(.15)
+    journal.db.close()
+
+
+def test_csfloat_doppler_uses_phase_for_sales_history():
+    journal, access, _, _, _, _ = setup(Config(admin_id=ADMIN))
+    notifier, stats = CaptureNotifier(), Stats()
+    listing = CSFloatListing(
+        "doppler-1", "★ Knife | Doppler", 20, .01,
+        "https://csfloat.com/item/doppler-1?id=doppler-1", "Phase 2")
+    handle_csfloat_listing(listing, journal, notifier, access, stats, reference_book())
+    assert len(notifier.sent) == 1
+    signal = notifier.sent[0][1]
+    assert signal.phase == "Phase 2"
+    assert signal.fair == 35
+    assert signal.roi == pytest.approx((35 * .92 - 20) / 20)
     journal.db.close()
 
 

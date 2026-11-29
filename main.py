@@ -28,6 +28,8 @@ MARKET_ALERT_INTERVAL = 600
 REFRESH = 10 * 60  # лимит API: 8 запросов за 5 минут, нам хватает одного за 10
 CSGOMARKET_SCAN_INTERVAL = 15 * 60
 CSFLOAT_SCAN_INTERVAL = 60
+CSFLOAT_SCAN_PAGES = 5
+CSFLOAT_SEARCH_SORTS = ("most_recent", "best_deal")
 
 
 async def refresh_prices(book: PriceBook, journal: Journal | None, cfg: Config) -> None:
@@ -354,6 +356,7 @@ def handle_csfloat_listing(
             currency="USD",
             wear=listing.wear,
             url=listing.url,
+            phase=listing.phase,
         ),
         journal, notifier, access, stats, book)
 
@@ -373,25 +376,26 @@ async def monitor_csfloat(
         while True:
             active = has_market_users(access, "csfloat")
             if active:
-                users = [u for u in access.users() if not u.paused]
-                low = min(
-                    access.market_settings(u.user_id, "csfloat").min_price
-                    for u in users
-                    if access.market_settings(u.user_id, "csfloat"))
-                high = max(
-                    access.market_settings(u.user_id, "csfloat").max_price
-                    for u in users
-                    if access.market_settings(u.user_id, "csfloat"))
+                market_settings = [
+                    settings for user in access.users() if not user.paused
+                    and (settings := access.market_settings(user.user_id, "csfloat"))
+                    and settings.enabled
+                ]
+                low = min(settings.min_price for settings in market_settings)
+                high = max(settings.max_price for settings in market_settings)
                 initialized = journal.market_baseline_completed("csfloat")
                 delay = CSFLOAT_SCAN_INTERVAL
                 try:
-                    async for listing in client.listings(session, low, high):
-                        if initialized:
-                            handle_csfloat_listing(
-                                listing, journal, notifier, access, stats, book)
-                        else:
-                            journal.add_market_signal(
-                                "csfloat", listing.listing_id, listing.price)
+                    for sort_by in CSFLOAT_SEARCH_SORTS:
+                        async for listing in client.listings(
+                                session, low, high, max_pages=CSFLOAT_SCAN_PAGES,
+                                sort_by=sort_by):
+                            if initialized:
+                                handle_csfloat_listing(
+                                    listing, journal, notifier, access, stats, book)
+                            else:
+                                journal.add_market_signal(
+                                    "csfloat", listing.listing_id, listing.price)
                     if not initialized:
                         journal.complete_market_baseline("csfloat")
                 except asyncio.CancelledError:
