@@ -7,9 +7,11 @@ import csgomarket
 import main
 from access import Access
 from config import Config
-from csfloat import CSFloatListing
-from main import handle_marketplace_listing, scan_csgomarket
-from notifier import ListingPage, MarketplaceSignal, Notifier, confirms_listing
+from csfloat import CSFloatListing, CSFloatPriceBook, CSFloatStats
+from main import handle_csfloat_listing, handle_marketplace_listing, scan_csgomarket
+from notifier import (
+    ListingPage, MarketplaceSignal, Notifier, confirms_listing, render_marketplace,
+)
 from pricing import PriceBook
 from stats import Stats
 from test_access import ADMIN, GUEST, setup
@@ -25,6 +27,10 @@ def reference_book():
                                    ("★ Knife | Doppler", "Phase 2", 35)]
     ])
     return book
+
+
+def csfloat_history(price=25):
+    return CSFloatStats(price, price, 10, 30)
 
 
 class CaptureNotifier:
@@ -77,10 +83,10 @@ def test_marketplace_delivery_is_per_user_and_deduplicated():
         signal = MarketplaceSignal(
             "CSFloat", "123", "AK", 12, "USD", .15,
             "https://csfloat.com/item/123?id=123")
-        handle_marketplace_listing(signal, journal, notifier, access, stats, reference_book())
+        handle_marketplace_listing(signal, journal, notifier, access, stats, csfloat_history())
         access.set_market_enabled(GUEST, "csfloat", True)
-        handle_marketplace_listing(signal, journal, notifier, access, stats, reference_book())
-        handle_marketplace_listing(signal, journal, notifier, access, stats, reference_book())
+        handle_marketplace_listing(signal, journal, notifier, access, stats, csfloat_history())
+        handle_marketplace_listing(signal, journal, notifier, access, stats, csfloat_history())
         assert [uid for uid, _ in notifier.sent] == [ADMIN, GUEST]
         assert all(s.url == "https://csfloat.com/item/123?id=123" and s.currency == "USD"
                    for _, s in notifier.sent)
@@ -166,8 +172,8 @@ def test_csfloat_monitor_waits_between_successful_scans(monkeypatch):
             def __init__(self, api_key):
                 assert api_key == "test-key"
 
-            async def listings(self, session, low, high):
-                calls.append("scan")
+            async def listings(self, session, low, high, *, max_pages, sort_by):
+                calls.append((sort_by, max_pages))
                 if False:
                     yield None
 
@@ -182,10 +188,56 @@ def test_csfloat_monitor_waits_between_successful_scans(monkeypatch):
             Config(admin_id=ADMIN, csfloat_api_key="test-key"))
         with pytest.raises(asyncio.CancelledError):
             await main.monitor_csfloat(
-                journal, CaptureNotifier(), access, Stats(), reference_book())
-        assert calls == ["scan", main.CSFLOAT_SCAN_INTERVAL]
+                journal, CaptureNotifier(), access, Stats(), CSFloatPriceBook())
+        assert calls == [("most_recent", main.CSFLOAT_SCAN_PAGES),
+                         ("best_deal", main.CSFLOAT_SCAN_PAGES),
+                         main.CSFLOAT_SCAN_INTERVAL]
         journal.db.close()
 
+    asyncio.run(run())
+
+
+def test_csfloat_monitor_loads_native_history_before_delivery(monkeypatch):
+    async def run():
+        class Session:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return None
+
+        listing = CSFloatListing(
+            "1", "AK", 20, .15, "https://csfloat.com/item/1?id=1", paint_index=1)
+        history_calls = []
+
+        class Client:
+            def __init__(self, api_key):
+                assert api_key == "test-key"
+
+            async def listings(self, session, low, high, *, max_pages, sort_by):
+                if sort_by == "most_recent":
+                    yield listing
+
+        class Book:
+            async def get(self, client, session, name, paint_index):
+                history_calls.append((type(client).__name__, name, paint_index))
+                return csfloat_history()
+
+        async def sleep(delay):
+            raise asyncio.CancelledError
+
+        monkeypatch.setattr(main.aiohttp, "ClientSession", lambda **kwargs: Session())
+        monkeypatch.setattr(main, "CSFloatClient", Client)
+        monkeypatch.setattr(main.asyncio, "sleep", sleep)
+        journal, access, _, _, _, _ = setup(
+            Config(admin_id=ADMIN, csfloat_api_key="test-key"))
+        journal.complete_market_baseline("csfloat")
+        notifier = CaptureNotifier()
+        with pytest.raises(asyncio.CancelledError):
+            await main.monitor_csfloat(journal, notifier, access, Stats(), Book())
+        assert history_calls == [("Client", "AK", 1)]
+        assert [(s.listing_id, s.fair) for _, s in notifier.sent] == [("1", 25)]
+        journal.db.close()
     asyncio.run(run())
 
 
@@ -270,7 +322,7 @@ def test_csgomarket_snapshot_migration_keeps_only_alert_candidates(monkeypatch):
 
 def test_main_starts_both_market_monitors(monkeypatch):
     async def run():
-        started = set()
+        started = {}
         journals = []
         real_journal = main.Journal
 
@@ -281,7 +333,7 @@ def test_main_starts_both_market_monitors(monkeypatch):
 
         def worker(name):
             async def task(*args):
-                started.add(name)
+                started[name] = args
                 await asyncio.Event().wait()
             return task
 
@@ -323,6 +375,9 @@ def test_main_starts_both_market_monitors(monkeypatch):
         assert "monitor_csfloat" in started
         assert "monitor_bitskins" in started
         assert "monitor_csgomarket" not in started
+        assert isinstance(started["monitor_csfloat"][4], CSFloatPriceBook)
+        assert isinstance(started["monitor_bitskins"][4], PriceBook)
+        assert started["monitor_csfloat"][4] is not started["monitor_bitskins"][4]
         with pytest.raises(sqlite3.ProgrammingError):
             journals[0].db.execute("SELECT 1")
     asyncio.run(run())
@@ -339,7 +394,9 @@ def test_alert_limit_is_per_marketplace_and_user_and_missing_links_are_skipped(m
     notifier, stats = CaptureNotifier(), Stats()
 
     def deliver(signal):
-        handle_marketplace_listing(signal, journal, notifier, access, stats, reference_book())
+        reference = (csfloat_history() if signal.provider.lower() == "csfloat"
+                     else reference_book())
+        handle_marketplace_listing(signal, journal, notifier, access, stats, reference)
 
     deliver(MarketplaceSignal("CSFloat", "1", "AK", 10, "USD"))
     assert not notifier.sent
@@ -381,24 +438,94 @@ def test_listing_page_rejects_other_lot(signal, body):
     assert page.matched
 
 
+def test_csfloat_and_skinport_price_books_are_not_interchangeable():
+    journal, access, _, _, _, _ = setup(Config(admin_id=ADMIN))
+    notifier, stats = CaptureNotifier(), Stats()
+    csfloat_signal = MarketplaceSignal(
+        "CSFloat", "1", "AK", 20, "USD", url="https://csfloat.com/item/1?id=1")
+    handle_marketplace_listing(
+        csfloat_signal, journal, notifier, access, stats, reference_book())
+    assert not notifier.sent
+    handle_marketplace_listing(
+        csfloat_signal, journal, notifier, access, stats, csfloat_history())
+    assert notifier.sent[0][1].fair == 25
+
+    with journal.db:
+        journal.db.execute(
+            "UPDATE user_market_settings SET enabled = 1 "
+            "WHERE user_id = ? AND provider = 'csgomarket'", (ADMIN,))
+    access.set_market_price(ADMIN, "csgomarket", 10, 100)
+    skinport_signal = MarketplaceSignal(
+        "CSGOMarket", "2", "AK", 20, "EUR", url="https://market.csgo.com/ru/AK?id=2")
+    handle_marketplace_listing(
+        skinport_signal, journal, notifier, access, stats, csfloat_history(50))
+    assert len(notifier.sent) == 1
+    handle_marketplace_listing(
+        skinport_signal, journal, notifier, access, stats, reference_book())
+    assert notifier.sent[1][1].fair == 25
+    assert notifier.sent[1][1].roi == pytest.approx(.15)
+    journal.db.close()
+
+
+def test_csfloat_notification_names_its_own_price_source():
+    text = render_marketplace(MarketplaceSignal(
+        "CSFloat", "1", "AK", 20, "USD", url="https://csfloat.com/item/1?id=1",
+        fair=25, profit=4.5, roi=.225, volume_7d=10, volume_30d=30,
+        history_limited=True))
+    assert "Медиана продаж CSFloat: 25.00 USD" in text
+    assert "Продажи CSFloat: 7 дней — 10, 30 дней — 30" in text
+    assert "при продаже на CSFloat" in text
+    assert "40 последних продаж" in text
+    assert "Skinport" not in text
+
+
 def test_market_filters_by_roi_and_requires_fresh_reference_prices():
     journal, access, _, _, _, _ = setup(Config(admin_id=ADMIN))
     access.redeem(access.create_invite(), GUEST, "guest")
     access.set_roi(GUEST, .20)
     notifier, stats = CaptureNotifier(), Stats()
-    book = reference_book()
-    # Net resale value: 25 * 0.92 = 23; ROI at 20 is 15%.
+    history = csfloat_history()
+    # Net resale value: 25 * 0.98 = 24.5; ROI at 21 is about 16.7%.
     item = MarketplaceSignal(
-        "CSFloat", "1", "AK", 20, "USD", url="https://csfloat.com/item/1?id=1")
+        "CSFloat", "1", "AK", 21, "USD", url="https://csfloat.com/item/1?id=1")
     handle_marketplace_listing(item, journal, notifier, access, stats, PriceBook())
     handle_marketplace_listing(
-        MarketplaceSignal("CSFloat", "2", "AK", 22, "USD",
+        MarketplaceSignal("CSFloat", "2", "AK", 23, "USD",
                           url="https://csfloat.com/item/2?id=2"),
-        journal, notifier, access, stats, book)
+        journal, notifier, access, stats, history)
     assert not notifier.sent
-    handle_marketplace_listing(item, journal, notifier, access, stats, book)
+    handle_marketplace_listing(item, journal, notifier, access, stats, history)
     assert [uid for uid, _ in notifier.sent] == [ADMIN]
-    assert notifier.sent[0][1].roi == pytest.approx(.15)
+    assert notifier.sent[0][1].roi == pytest.approx((25 * .98 - 21) / 21)
+    journal.db.close()
+
+
+def test_csfloat_doppler_uses_paint_index_for_sales_history():
+    journal, access, _, _, _, _ = setup(Config(admin_id=ADMIN))
+    notifier, stats = CaptureNotifier(), Stats()
+    listing = CSFloatListing(
+        "doppler-1", "★ Knife | Doppler", 20, .01,
+        "https://csfloat.com/item/doppler-1?id=doppler-1", "Phase 2", 449)
+    handle_csfloat_listing(
+        listing, journal, notifier, access, stats, csfloat_history(35))
+    assert len(notifier.sent) == 1
+    signal = notifier.sent[0][1]
+    assert signal.phase == "Phase 2"
+    assert signal.paint_index == 449
+    assert signal.fair == 35
+    assert signal.roi == pytest.approx((35 * .98 - 20) / 20)
+    journal.db.close()
+
+
+def test_csfloat_doppler_without_paint_index_is_not_priced():
+    journal, access, _, _, _, _ = setup(Config(admin_id=ADMIN))
+    notifier, stats = CaptureNotifier(), Stats()
+    listing = CSFloatListing(
+        "doppler-1", "★ Knife | Doppler", 20, .01,
+        "https://csfloat.com/item/doppler-1?id=doppler-1", "Phase 2")
+    handle_csfloat_listing(
+        listing, journal, notifier, access, stats, csfloat_history(35))
+    assert not notifier.sent
     journal.db.close()
 
 
@@ -422,6 +549,35 @@ def test_telegram_worker_only_sends_confirmed_listing(monkeypatch):
             assert len(session.sent) == 1
             button = session.markups[-1].inline_keyboard[0][0]
             assert button.url == "https://csfloat.com/item/22?id=22"
+        finally:
+            await notifier.close()
+            journal.db.close()
+    asyncio.run(run())
+
+
+def test_csfloat_priced_signal_reaches_telegram_with_native_source(monkeypatch):
+    async def run():
+        journal, access, bot, session, _, _ = setup(
+            Config(admin_id=ADMIN, csfloat_api_key="test-key"))
+        notifier = Notifier(bot, access, pause=0)
+
+        async def verify(signal, api_key):
+            assert api_key == "test-key"
+            assert signal.fair == 25
+            return True
+
+        monkeypatch.setattr("notifier.confirms_listing", verify)
+        listing = CSFloatListing(
+            "123", "AK", 20, .15, "https://csfloat.com/item/123?id=123")
+        handle_csfloat_listing(
+            listing, journal, notifier, access, Stats(), csfloat_history())
+        try:
+            await asyncio.wait_for(notifier.queues[ADMIN].join(), 2)
+            assert len(session.sent) == 1
+            text = session.sent[0][1]
+            assert "Медиана продаж CSFloat: 25.00 USD" in text
+            assert "при продаже на CSFloat" in text
+            assert "Skinport" not in text
         finally:
             await notifier.close()
             journal.db.close()

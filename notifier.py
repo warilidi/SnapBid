@@ -37,9 +37,13 @@ class MarketplaceSignal:
     wear: float | None = None
     url: str | None = None
     phase: str | None = None
+    paint_index: int | None = None
     fair: float | None = None
     profit: float | None = None
     roi: float | None = None
+    volume_7d: int | None = None
+    volume_30d: int | None = None
+    history_limited: bool = False
 
 
 Notification: TypeAlias = Signal | MarketplaceSignal
@@ -77,10 +81,17 @@ def render_marketplace(s: MarketplaceSignal) -> str:
         lines.append(f"Float: {s.wear:.4f}")
     if s.fair is not None and s.profit is not None and s.roi is not None:
         currency = html.escape(s.currency)
-        lines.extend([
-            f"Ориентир по продажам Skinport: {s.fair:.2f} {currency}",
-            f"Оценка прибыли при продаже на Skinport: {s.profit:.2f} {currency} ({s.roi:.1%})",
-        ])
+        source = "CSFloat" if s.provider.lower() == "csfloat" else "Skinport"
+        lines.append(f"Медиана продаж {source}: {s.fair:.2f} {currency}")
+        if source == "CSFloat" and s.volume_7d is not None and s.volume_30d is not None:
+            lines.append(
+                f"Продажи CSFloat: 7 дней — {s.volume_7d}, 30 дней — {s.volume_30d}")
+        lines.append(
+            f"Расчётная прибыль при продаже на {source}: "
+            f"{s.profit:.2f} {currency} ({s.roi:.1%})")
+        if source == "CSFloat" and s.history_limited:
+            lines.append(
+                "<i>CSFloat вернул 40 последних продаж; медиана — по доступной выборке.</i>")
     else:
         lines.append("<i>История продаж и комиссия не включены: данные не подтверждены.</i>")
     return "\n".join(lines)

@@ -37,6 +37,7 @@ class Config:
     fee: float = 0.08
     fee_high: float = 0.06
     fee_high_from: float = 1000.0
+    csfloat_fee: float = 0.02
     db_path: str = "signals.db"
     dmarket_api_key: str = field(default="", repr=False)
     dmarket_secret_key: str = field(default="", repr=False)
@@ -69,6 +70,7 @@ class Config:
             fee=float(env("FEE", d.fee)),
             fee_high=float(env("FEE_HIGH", d.fee_high)),
             fee_high_from=float(env("FEE_HIGH_FROM", d.fee_high_from)),
+            csfloat_fee=float(env("CSFLOAT_FEE", d.csfloat_fee)),
             db_path=env("DB_PATH", d.db_path),
             dmarket_api_key=env("DMARKET_API_KEY", ""),
             dmarket_secret_key=env("DMARKET_SECRET_KEY", ""),

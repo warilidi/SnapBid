@@ -12,12 +12,14 @@ from billing import Billing, CryptoPay
 from config import Config
 import csgomarket
 from dmarket import DMarketClient, DMarketListing
-from csfloat import CSFloatClient, CSFloatListing
+from csfloat import CSFloatClient, CSFloatListing, CSFloatPriceBook, CSFloatStats
 from bitskins import BitSkinsClient, BitSkinsListing
 from handlers import build_router
 from journal import Journal
 from notifier import MarketplaceSignal, Notifier
-from pricing import PriceBook, check, evaluate, make_key, net_profit
+from pricing import (
+    PriceBook, check, csfloat_net_profit, evaluate, make_key, net_profit,
+)
 from stars import Stars, build_stars_router
 from stats import Stats
 
@@ -28,6 +30,8 @@ MARKET_ALERT_INTERVAL = 600
 REFRESH = 10 * 60  # лимит API: 8 запросов за 5 минут, нам хватает одного за 10
 CSGOMARKET_SCAN_INTERVAL = 15 * 60
 CSFLOAT_SCAN_INTERVAL = 60
+CSFLOAT_SCAN_PAGES = 5
+CSFLOAT_SEARCH_SORTS = ("most_recent", "best_deal")
 
 
 async def refresh_prices(book: PriceBook, journal: Journal | None, cfg: Config) -> None:
@@ -97,27 +101,38 @@ def handle_event(event: dict, book: PriceBook, journal: Journal, notifier: Notif
 
 
 def _prepare_marketplace_signal(
-    signal: MarketplaceSignal, cfg: Config, stats: Stats, book: PriceBook | None,
+    signal: MarketplaceSignal, cfg: Config, stats: Stats,
+    reference: PriceBook | CSFloatStats | None,
 ) -> MarketplaceSignal | None:
     provider = signal.provider.lower()
     limited = provider in ("csgomarket", "bitskins", "csfloat")
     if limited and not signal.url:
         stats.add(f"{signal.provider}: нет ссылки")
         return None
-    if limited:
-        history = book.get(make_key(signal.name, signal.phase)) if book and book.is_fresh() else None
-        # Never price an unspecified or unrecognised Doppler phase as a different variant.
-        if ("doppler" in signal.name.lower() and not signal.phase
-                or history is None or history.volume_7d < cfg.min_volume_7d
-                or history.volume_30d < cfg.min_volume_30d):
-            stats.add(f"{signal.provider}: нет подходящей истории продаж")
-            return None
-        profit = net_profit(signal.price, history.fair, cfg)
-        if profit < cfg.min_profit:
-            stats.add(f"{signal.provider}: прибыль ниже порога")
-            return None
-        return replace(signal, fair=history.fair, profit=profit, roi=profit / signal.price)
-    return signal
+    if provider == "csfloat":
+        history = reference if isinstance(reference, CSFloatStats) else None
+        missing_variant = "doppler" in signal.name.lower() and signal.paint_index is None
+    elif limited:
+        history = (reference.get(make_key(signal.name, signal.phase))
+                   if isinstance(reference, PriceBook) and reference.is_fresh() else None)
+        missing_variant = "doppler" in signal.name.lower() and not signal.phase
+    else:
+        return signal
+    if (missing_variant or history is None
+            or history.volume_7d < cfg.min_volume_7d
+            or history.volume_30d < cfg.min_volume_30d):
+        stats.add(f"{signal.provider}: нет подходящей истории продаж")
+        return None
+    profit = (csfloat_net_profit(signal.price, history.fair, cfg)
+              if provider == "csfloat"
+              else net_profit(signal.price, history.fair, cfg))
+    if profit < cfg.min_profit:
+        stats.add(f"{signal.provider}: прибыль ниже порога")
+        return None
+    return replace(
+        signal, fair=history.fair, profit=profit, roi=profit / signal.price,
+        volume_7d=history.volume_7d, volume_30d=history.volume_30d,
+        history_limited=getattr(history, "sample_limited", False))
 
 
 def _deliver_marketplace_signal(
@@ -163,9 +178,9 @@ def _deliver_marketplace_signal(
 
 def handle_marketplace_listing(
     signal: MarketplaceSignal, journal: Journal, notifier: Notifier,
-    access: Access, stats: Stats, book: PriceBook | None = None,
+    access: Access, stats: Stats, reference: PriceBook | CSFloatStats | None = None,
 ) -> None:
-    signal = _prepare_marketplace_signal(signal, access.cfg, stats, book)
+    signal = _prepare_marketplace_signal(signal, access.cfg, stats, reference)
     if signal is not None:
         _deliver_marketplace_signal(signal, journal, notifier, access, stats)
 
@@ -343,7 +358,7 @@ async def monitor_dmarket(
 
 def handle_csfloat_listing(
     listing: CSFloatListing, journal: Journal, notifier: Notifier,
-    access: Access, stats: Stats, book: PriceBook,
+    access: Access, stats: Stats, history: CSFloatStats | None,
 ) -> None:
     handle_marketplace_listing(
         MarketplaceSignal(
@@ -354,13 +369,15 @@ def handle_csfloat_listing(
             currency="USD",
             wear=listing.wear,
             url=listing.url,
+            phase=listing.phase,
+            paint_index=listing.paint_index,
         ),
-        journal, notifier, access, stats, book)
+        journal, notifier, access, stats, history)
 
 
 async def monitor_csfloat(
     journal: Journal, notifier: Notifier, access: Access,
-    stats: Stats, book: PriceBook,
+    stats: Stats, book: CSFloatPriceBook,
 ) -> None:
     if not access.cfg.csfloat_api_key:
         stats.add("CSFloat: требуется CSFLOAT_API_KEY")
@@ -373,25 +390,28 @@ async def monitor_csfloat(
         while True:
             active = has_market_users(access, "csfloat")
             if active:
-                users = [u for u in access.users() if not u.paused]
-                low = min(
-                    access.market_settings(u.user_id, "csfloat").min_price
-                    for u in users
-                    if access.market_settings(u.user_id, "csfloat"))
-                high = max(
-                    access.market_settings(u.user_id, "csfloat").max_price
-                    for u in users
-                    if access.market_settings(u.user_id, "csfloat"))
+                market_settings = [
+                    settings for user in access.users() if not user.paused
+                    and (settings := access.market_settings(user.user_id, "csfloat"))
+                    and settings.enabled
+                ]
+                low = min(settings.min_price for settings in market_settings)
+                high = max(settings.max_price for settings in market_settings)
                 initialized = journal.market_baseline_completed("csfloat")
                 delay = CSFLOAT_SCAN_INTERVAL
                 try:
-                    async for listing in client.listings(session, low, high):
-                        if initialized:
-                            handle_csfloat_listing(
-                                listing, journal, notifier, access, stats, book)
-                        else:
-                            journal.add_market_signal(
-                                "csfloat", listing.listing_id, listing.price)
+                    for sort_by in CSFLOAT_SEARCH_SORTS:
+                        async for listing in client.listings(
+                                session, low, high, max_pages=CSFLOAT_SCAN_PAGES,
+                                sort_by=sort_by):
+                            if initialized:
+                                history = await book.get(
+                                    client, session, listing.name, listing.paint_index)
+                                handle_csfloat_listing(
+                                    listing, journal, notifier, access, stats, history)
+                            else:
+                                journal.add_market_signal(
+                                    "csfloat", listing.listing_id, listing.price)
                     if not initialized:
                         journal.complete_market_baseline("csfloat")
                 except asyncio.CancelledError:
@@ -506,6 +526,7 @@ async def main() -> None:
     book, journal = PriceBook(), Journal(cfg.db_path)
     access = Access(journal.db, cfg)
     usd_book = book if cfg.currency == "USD" else PriceBook()
+    csfloat_book = CSFloatPriceBook()
     bot = Bot(cfg.token)
     notifier = Notifier(bot, access)
     dispatcher = Dispatcher()
@@ -523,7 +544,7 @@ async def main() -> None:
             if usd_book is not book:
                 tasks.create_task(refresh_prices(usd_book, None, replace(cfg, currency="USD")))
             tasks.create_task(listen(book, journal, notifier, access, cfg, stats))
-            tasks.create_task(monitor_csfloat(journal, notifier, access, stats, usd_book))
+            tasks.create_task(monitor_csfloat(journal, notifier, access, stats, csfloat_book))
             tasks.create_task(monitor_bitskins(journal, notifier, access, stats, usd_book))
             tasks.create_task(log_stats(stats))
             if billing:
