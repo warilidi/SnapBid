@@ -5,7 +5,7 @@ from datetime import datetime
 import pytest
 from aiogram import Bot, Dispatcher
 from aiogram.client.session.base import BaseSession
-from aiogram.methods import AnswerCallbackQuery, GetMe, SendMessage
+from aiogram.methods import AnswerCallbackQuery, EditMessageText, GetMe, SendMessage
 from aiogram.types import CallbackQuery, Chat, Message, Update, User
 
 from access import Access
@@ -26,6 +26,7 @@ class FakeSession(BaseSession):
     def __init__(self):
         super().__init__()
         self.sent = []
+        self.edits = []
         self.markups = []
         self.answers = []
 
@@ -35,6 +36,11 @@ class FakeSession(BaseSession):
         if isinstance(method, AnswerCallbackQuery):
             self.answers.append(method.text)
             return True
+        if isinstance(method, EditMessageText):
+            self.edits.append((method.chat_id, method.message_id, method.text))
+            self.sent.append((method.chat_id, method.text))
+            self.markups.append(method.reply_markup)
+            return None
         assert isinstance(method, SendMessage)
         self.sent.append((method.chat_id, method.text))
         self.markups.append(method.reply_markup)
@@ -82,14 +88,17 @@ def setup(cfg=CFG, stats=None):
 def test_invite_first_only_and_permissions():
     async def run():
         _, access, _, _, say, _ = setup()
-        assert await say(STRANGER, "/start") == [(STRANGER, "Нет доступа.")]
+        response = await say(STRANGER, "/start")
+        assert len(response) == 1 and "Нет доступа." in response[0][1]
         for cmd in ("/invite", "/users", "/settings", "/roi 5", "hi"):
             assert await say(STRANGER, cmd) == []
-        link = (await say(ADMIN, "/invite"))[0][1].split()[0]
-        code = link.split("start=")[1]
+        link = next(line for line in (await say(ADMIN, "/invite"))[0][1].splitlines()
+                    if "https://t.me/" in line)
+        code = link.split("start=")[1].split("<")[0]
         await say(ADMIN, f"/start {code}")  # у админа ссылка не сгорает
         assert "Доступ открыт" in (await say(GUEST, f"/start {code}"))[0][1]
-        assert await say(STRANGER, f"/start {code}") == [(STRANGER, "Нет доступа.")]
+        reused = await say(STRANGER, f"/start {code}")
+        assert len(reused) == 1 and "Нет доступа." in reused[0][1]
         assert {u.user_id for u in access.users()} == {ADMIN, GUEST}
         assert "/invite" not in (await say(GUEST, "/start"))[0][1]
         await say(GUEST, "/invite")
@@ -202,7 +211,7 @@ def test_marketplace_inline_controls_disable_dmarket_in_restricted_regions():
         assert access.redeem(access.create_invite(), GUEST, "guest")
 
         await tap(GUEST, "markets:open")
-        assert session.sent[-1][1].startswith("Выберите площадку:")
+        assert "Площадки и фильтры" in session.sent[-1][1]
         assert "DMarket" not in session.sent[-1][1]
         assert "Россия" not in session.sent[-1][1]
         assert all(
@@ -327,7 +336,7 @@ def test_inline_navigation_authorization_and_repeated_actions():
 
         await say(GUEST, "/start")
         assert {button.callback_data for row in session.markups[-1].inline_keyboard
-                for button in row} == {"menu:status", "menu:settings"}
+                for button in row} == {"menu:status", "menu:settings", "markets:open"}
 
         await tap(STRANGER, "menu:settings")
         assert session.sent == []
@@ -336,10 +345,13 @@ def test_inline_navigation_authorization_and_repeated_actions():
         assert session.sent == []
         assert session.answers[-1] == "Недостаточно прав."
 
+        edit_count = len(session.edits)
         await tap(GUEST, "menu:settings")
         assert "Сигналы: включены" in session.sent[-1][1]
+        assert len(session.edits) == edit_count + 1
+        assert session.edits[-1][:2] == (GUEST, 1)
         await tap(GUEST, "menu:status")
-        assert session.sent[-1][1] == "Статистика недоступна."
+        assert "Статистика пока недоступна." in session.sent[-1][1]
         await tap(GUEST, "settings:pause")
         assert access.get(GUEST).paused
         await tap(GUEST, "settings:pause")

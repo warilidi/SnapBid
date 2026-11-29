@@ -1,5 +1,4 @@
 import asyncio
-import html
 import json
 import logging
 from dataclasses import dataclass
@@ -12,11 +11,12 @@ import aiohttp
 
 from aiogram import Bot
 from aiogram.exceptions import TelegramRetryAfter
-from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOptions
 
 from access import Access
 from csfloat import CSFloatClient
 from pricing import Signal
+from ui import escape, screen
 
 log = logging.getLogger("notifier")
 LISTING_HOSTS = {
@@ -25,6 +25,11 @@ LISTING_HOSTS = {
     "csfloat": "csfloat.com",
 }
 MAX_LISTING_PAGE_BYTES = 4 * 1024 * 1024
+PREVIEW_OFF = LinkPreviewOptions(is_disabled=True)
+PROVIDER_NAMES = {
+    "csgomarket": "CSGOMarket", "bitskins": "BitSkins",
+    "csfloat": "CSFloat", "skinport": "Skinport",
+}
 
 
 @dataclass(frozen=True)
@@ -51,50 +56,71 @@ Notification: TypeAlias = Signal | MarketplaceSignal
 
 def render(s: Signal) -> str:
     title = s.name + (f" [{s.version}]" if s.version else "")
-    lines = [
-        f"<b>{html.escape(title)}</b>",
-        f"Цена в событии размещения: <b>{s.price:.2f} {s.currency}</b>",
-        f"Медиана продаж: {s.fair:.2f} {s.currency} (за 7 дней продаж: {s.volume_7d})",
-        f"Расчётная прибыль после комиссии: {s.profit:.2f} {s.currency} ({s.roi:.1%})",
+    body = [
+        f"<b>{escape(title)}</b>",
+        "",
+        "Цена в событии размещения: "
+        f"<b>{s.price:.2f} {escape(s.currency)}</b>",
+        f"Медиана продаж: {s.fair:.2f} {escape(s.currency)} "
+        f"(за 7 дней продаж: {s.volume_7d})",
+        f"Расчётная прибыль после комиссии: "
+        f"<b>{s.profit:.2f} {escape(s.currency)} · {s.roi:.1%}</b>",
     ]
+    details = []
     if s.wear is not None:
-        lines.append(f"Float: {s.wear:.4f}")
+        details.append(f"Float: {s.wear:.4f}")
     if isinstance(s.lock, str):
         try:
             lock_date = date.fromisoformat(s.lock[:10]).isoformat()
         except ValueError:
             pass
         else:
-            lines.append(f"Trade lock до: {html.escape(lock_date)}")
-    lines.append("<i>Это оценка, а не гарантия: цена может измениться.</i>")
-    return "\n".join(lines)
+            details.append(f"Trade lock до: {escape(lock_date)}")
+    if details:
+        body.extend(["", "  ·  ".join(details)])
+    body.extend(["", "<i>Это оценка, а не гарантия: цена может измениться.</i>"])
+    return screen("Сигнал · Skinport", "\n".join(body), "Подтверждённое размещение")
 
 
 def render_marketplace(s: MarketplaceSignal) -> str:
-    lines = [
-        f"<b>{html.escape(s.name)}</b>",
-        f"Цена объявления: <b>{s.price:.2f} {html.escape(s.currency)}</b>",
-        f"Площадка: {html.escape(s.provider)}",
-        f"ID лота: <code>{html.escape(s.listing_id)}</code>",
+    provider = PROVIDER_NAMES.get(s.provider.lower(), s.provider)
+    source = "CSFloat" if s.provider.lower() == "csfloat" else "Skinport"
+    body = [
+        f"<b>{escape(s.name)}</b>",
+        "",
+        f"Цена объявления: <b>{s.price:.2f} {escape(s.currency)}</b>",
+        f"Площадка: {escape(s.provider)}",
+        f"ID лота: <code>{escape(s.listing_id)}</code>",
     ]
+    details = []
     if s.wear is not None:
-        lines.append(f"Float: {s.wear:.4f}")
+        details.append(f"Float: {s.wear:.4f}")
+    if s.phase:
+        details.append(f"Фаза: {escape(s.phase)}")
+    if s.paint_index is not None:
+        details.append(f"Paint index: {s.paint_index}")
+    if details:
+        body.extend(["", "  ·  ".join(details)])
+    body.append("")
     if s.fair is not None and s.profit is not None and s.roi is not None:
-        currency = html.escape(s.currency)
-        source = "CSFloat" if s.provider.lower() == "csfloat" else "Skinport"
-        lines.append(f"Медиана продаж {source}: {s.fair:.2f} {currency}")
+        currency = escape(s.currency)
+        body.append(f"Медиана продаж {source}: {s.fair:.2f} {currency}")
         if source == "CSFloat" and s.volume_7d is not None and s.volume_30d is not None:
-            lines.append(
+            body.append(
                 f"Продажи CSFloat: 7 дней — {s.volume_7d}, 30 дней — {s.volume_30d}")
-        lines.append(
+        body.append(
             f"Расчётная прибыль при продаже на {source}: "
-            f"{s.profit:.2f} {currency} ({s.roi:.1%})")
+            f"<b>{s.profit:.2f} {currency} · {s.roi:.1%}</b>")
         if source == "CSFloat" and s.history_limited:
-            lines.append(
-                "<i>CSFloat вернул 40 последних продаж; медиана — по доступной выборке.</i>")
+            body.extend([
+                "",
+                "<i>CSFloat вернул 40 последних продаж; "
+                "медиана — по доступной выборке.</i>",
+            ])
     else:
-        lines.append("<i>История продаж и комиссия не включены: данные не подтверждены.</i>")
-    return "\n".join(lines)
+        body.append("<i>История продаж и комиссия не включены: данные не подтверждены.</i>")
+    body.extend(["", "<i>Расчётная оценка, а не гарантия прибыли.</i>"])
+    return screen(f"Сигнал · {provider}", "\n".join(body), "Лот подтверждён")
 
 
 class ListingPage(HTMLParser):
@@ -189,16 +215,15 @@ class Notifier:
 
     async def send(self, user_id: int, s: Notification) -> None:
         if isinstance(s, Signal):
-            text = render(s)
-            url = s.url
+            text, url = render(s), s.url
         else:
-            text = render_marketplace(s)
-            url = s.url
+            text, url = render_marketplace(s), s.url
         keyboard = InlineKeyboardMarkup(inline_keyboard=[
             [InlineKeyboardButton(text="Открыть лот", url=url)]
         ]) if url else None
         await self.bot.send_message(
-            user_id, text, parse_mode="HTML", reply_markup=keyboard)
+            user_id, text, parse_mode="HTML", reply_markup=keyboard,
+            link_preview_options=PREVIEW_OFF)
 
     def _deliverable(self, user_id: int, signal: Notification) -> bool:
         user = self.access.get(user_id)
