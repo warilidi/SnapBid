@@ -342,7 +342,7 @@ def test_main_starts_both_market_monitors(monkeypatch):
                 pass
 
         class Bot:
-            def __init__(self, token):
+            def __init__(self, token, **kwargs):
                 self.session = Session()
 
         class Notifier:

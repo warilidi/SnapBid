@@ -5,13 +5,15 @@ import time
 from aiogram import F, Router
 from aiogram.filters import Command, CommandObject
 from aiogram.types import (CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup,
-                           LabeledPrice, Message, PreCheckoutQuery)
+                           LabeledPrice, LinkPreviewOptions, Message, PreCheckoutQuery)
 
 from access import Access
 from billing import date
+from ui import escape, field, screen
 
 log = logging.getLogger("stars")
 FOREVER = float("inf")
+PREVIEW_OFF = LinkPreviewOptions(is_disabled=True)
 
 
 class Stars:
@@ -33,33 +35,47 @@ class Stars:
 
     def offer(self, user_id: int, crypto: bool) -> tuple[str, InlineKeyboardMarkup]:
         c = self.cfg
-        text = f"Подписка на {c.sub_days} дн.\n⭐ {c.stars_price} Stars: оплата прямо здесь"
+        body = (
+            f"{field('Срок доступа', f'{c.sub_days} дней')}\n"
+            f"{field('Telegram Stars', f'{c.stars_price} Stars · оплата прямо в Telegram')}")
         if c.sales_contact:
-            text += (f"\nИли {c.sub_price} $: по поводу покупки пишите {c.sales_contact}"
-                     f"\nВаш ID: {user_id}")
-        text += "\n\nУсловия: /terms\nНажимая кнопку оплаты, вы соглашаетесь с ними."
+            body += (
+                f"\n{field('Альтернативная оплата', f'{c.sub_price} {c.sub_asset}')}\n"
+                f"{field('Менеджер', c.sales_contact)}\n"
+                f"{field('Ваш ID', user_id)}")
+        body += (
+            "\n\n<i>Автопродления нет. Нажимая кнопку оплаты, "
+            "вы соглашаетесь с условиями подписки.</i>")
         rows = [[InlineKeyboardButton(
-            text=f"Согласен, оплатить {c.stars_price} ⭐", callback_data="stars")]]
+            text=f"Оплатить {c.stars_price} Stars", callback_data="stars")]]
         if crypto:
             rows.append([InlineKeyboardButton(
-                text=f"Согласен, оплатить {c.sub_price} {c.sub_asset}", callback_data="buy")])
+                text=f"Оплатить {c.sub_price} {c.sub_asset}", callback_data="buy")])
         rows.append([InlineKeyboardButton(text="Условия подписки", callback_data="menu:terms")])
         rows.append([InlineKeyboardButton(text="В главное меню", callback_data="menu:home")])
-        return text, InlineKeyboardMarkup(inline_keyboard=rows)
+        return (
+            screen("Подписка SnapBid", body, "Доступ к персональным сигналам"),
+            InlineKeyboardMarkup(inline_keyboard=rows),
+        )
 
     def terms(self) -> str:
         c = self.cfg
-        return (
-            f"Условия подписки\n\n"
-            f"1. {c.sub_days} дн. доступа к сигналам о лотах CS2 на Skinport. "
-            f"Автопродления нет.\n"
-            f"2. Прибыль в сигналах расчётная и не гарантирована. Цена может упасть, "
-            f"лот могут купить раньше. Решение о покупке принимаете вы.\n"
-            f"3. Бот ничего не покупает и не продаёт за вас.\n"
-            f"4. Количество сигналов зависит от рынка и ваших фильтров. "
-            f"Возможны перерывы в работе.\n"
-            f"5. Вопросы и возвраты: /paysupport. Поддержка Telegram и поддержка "
-            f"ботов с покупками в этом боте не помогают.")
+        body = (
+            f"<b>01 · Доступ</b><br/>"
+            f"{c.sub_days} дн. доступа к сигналам о лотах CS2 на Skinport, BitSkins "
+            f"и CSFloat. Автопродления нет.<br/><br/>"
+            f"<b>02 · Расчётная прибыль</b><br/>"
+            f"Прибыль в сигналах расчётная и не гарантирована. Цена может упасть, "
+            f"лот могут купить раньше. Решение о покупке принимаете вы.<br/><br/>"
+            f"<b>03 · Роль бота</b><br/>"
+            f"Бот ничего не покупает и не продаёт за вас.<br/><br/>"
+            f"<b>04 · Наличие сигналов</b><br/>"
+            f"Количество сигналов зависит от рынка и ваших фильтров. "
+            f"Возможны перерывы в работе.<br/><br/>"
+            f"<b>05 · Поддержка</b><br/>"
+            f"Вопросы и возвраты: <code>/paysupport</code>. Поддержка Telegram и "
+            f"поддержка ботов с покупками в этом боте не помогают.")
+        return screen("Условия подписки", body, "Пожалуйста, прочитайте перед оплатой")
 
     def check(self, user_id: int, payload: str, currency: str, amount: int) -> str | None:
         expected = f"sub:{user_id}:{self.cfg.sub_days}"
@@ -128,14 +144,27 @@ def build_stars_router(stars: Stars, crypto: bool = False) -> Router:
             except Exception as e:
                 log.error("Возврат %s не прошёл: %s", charge, e)
                 note = "Подписка не выдана. Администратор проверит возврат."
-            reason = f" Причина: {error}" if error else ""
-            admin_note = f"Платёж ID {uid} без выдачи доступа.{reason} {note}\n/refund {charge}"
+            admin_note = (
+                screen("Платёж без выдачи доступа",
+                       f"{field('ID', uid)}<br/>{field('Платёж', charge)}<br/>"
+                       f"{field('Статус', note)}<br/><br/>"
+                       f"<code>/refund {escape(charge)}</code>"))
         else:
-            note = f"Оплата получена. Доступ до {date(result)}\nКоманды: /start"
-            admin_note = (f"⭐ {p.total_amount} от ID {uid} ({m.from_user.full_name})\n"
-                          f"Возврат: /refund {charge}")
-        await m.answer(note)
-        await m.bot.send_message(cfg.admin_id, admin_note)
+            note = screen(
+                "Оплата получена",
+                f"{field('Доступ до', date(result))}<br/><br/>"
+                "<i>Настройте площадки и фильтры командой /start.</i>",
+                "Подписка активна")
+            admin_note = screen(
+                "Новый платёж Stars",
+                f"{field('Сумма', f'{p.total_amount} Stars')}<br/>"
+                f"{field('Пользователь', f'{uid} · {m.from_user.full_name}')}<br/>"
+                f"{field('Платёж', charge)}<br/><br/>"
+                f"<code>/refund {escape(charge)}</code>")
+        await m.answer(note, parse_mode="HTML", link_preview_options=PREVIEW_OFF)
+        await m.bot.send_message(
+            cfg.admin_id, admin_note, parse_mode="HTML",
+            link_preview_options=PREVIEW_OFF)
 
     @router.pre_checkout_query()
     async def pre_checkout(q: PreCheckoutQuery):
@@ -145,13 +174,21 @@ def build_stars_router(stars: Stars, crypto: bool = False) -> Router:
 
     @router.message(Command("terms"))
     async def terms(m: Message):
-        await m.answer(stars.terms())
+        await m.answer(stars.terms(), parse_mode="HTML",
+                       link_preview_options=PREVIEW_OFF,
+                       reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
+                           InlineKeyboardButton(text="К покупке", callback_data="menu:buy"),
+                           InlineKeyboardButton(text="В главное меню", callback_data="menu:home"),
+                       ]]))
 
     @router.callback_query(F.data == "menu:terms", F.message.chat.type == "private")
     async def terms_button(q: CallbackQuery):
         await q.answer()
-        await q.bot.send_message(
-            q.from_user.id, stars.terms(),
+        if not isinstance(q.message, Message):
+            return
+        await q.bot.edit_message_text(
+            chat_id=q.message.chat.id, message_id=q.message.message_id,
+            text=stars.terms(), parse_mode="HTML", link_preview_options=PREVIEW_OFF,
             reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
                 InlineKeyboardButton(text="К покупке", callback_data="menu:buy"),
                 InlineKeyboardButton(text="В главное меню", callback_data="menu:home"),
@@ -161,9 +198,15 @@ def build_stars_router(stars: Stars, crypto: bool = False) -> Router:
     async def buy(m: Message):
         error = stars.refusal(m.from_user.id)
         if error:
-            return await m.answer(error)
+            return await m.answer(screen("Подписка", error), parse_mode="HTML",
+                                  link_preview_options=PREVIEW_OFF,
+                                  reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
+                                      InlineKeyboardButton(
+                                          text="В главное меню", callback_data="menu:home")
+                                  ]]))
         text, keyboard = stars.offer(m.from_user.id, crypto)
-        await m.answer(text, reply_markup=keyboard)
+        await m.answer(text, reply_markup=keyboard, parse_mode="HTML",
+                       link_preview_options=PREVIEW_OFF)
 
     @router.callback_query(F.data == "stars", F.message.chat.type == "private")
     async def invoice(q: CallbackQuery):
@@ -187,12 +230,20 @@ def build_stars_router(stars: Stars, crypto: bool = False) -> Router:
         charge = (command.args or "").strip()
         row = stars.payment(charge)
         if not row or row[2] != "paid":
-            return await m.answer("Платёж не найден или уже возвращён.")
+            return await m.answer(screen(
+                "Возврат Stars", "Платёж не найден или уже возвращён."),
+                parse_mode="HTML", link_preview_options=PREVIEW_OFF)
         try:
             await m.bot.refund_star_payment(user_id=row[0], telegram_payment_charge_id=charge)
         except Exception as e:
-            return await m.answer(f"Возврат не прошёл: {e}")
+            return await m.answer(screen(
+                "Возврат не выполнен", f"Telegram ответил: {escape(e)}"),
+                parse_mode="HTML", link_preview_options=PREVIEW_OFF)
         stars.mark_refunded(charge)
-        await m.answer(f"Звёзды возвращены ID {row[0]}, оплаченные дни списаны.")
+        await m.answer(screen(
+            "Stars возвращены",
+            f"{field('ID', row[0])}<br/>{field('Платёж', charge)}<br/><br/>"
+            "<i>Оплаченные дни доступа списаны.</i>"),
+            parse_mode="HTML", link_preview_options=PREVIEW_OFF)
 
     return router

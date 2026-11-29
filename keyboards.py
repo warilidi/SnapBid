@@ -9,6 +9,9 @@ def main_menu(has_access: bool, can_buy: bool, is_admin: bool) -> InlineKeyboard
             InlineKeyboardButton(text="Статус", callback_data="menu:status"),
             InlineKeyboardButton(text="Настройки", callback_data="menu:settings"),
         ])
+        rows.append([
+            InlineKeyboardButton(text="Площадки и фильтры", callback_data="markets:open"),
+        ])
     if can_buy:
         rows.append([InlineKeyboardButton(text="Подписка", callback_data="menu:buy")])
     if is_admin:
@@ -16,9 +19,16 @@ def main_menu(has_access: bool, can_buy: bool, is_admin: bool) -> InlineKeyboard
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-def back_to_menu() -> InlineKeyboardMarkup:
+def back_to_menu(label: str = "В главное меню") -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[[
-        InlineKeyboardButton(text="В главное меню", callback_data="menu:home")]])
+        InlineKeyboardButton(text=label, callback_data="menu:home")]])
+
+
+def status_menu() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="Обновить", callback_data="menu:status")],
+        [InlineKeyboardButton(text="В главное меню", callback_data="menu:home")],
+    ])
 
 
 def settings_menu(paused: bool) -> InlineKeyboardMarkup:
@@ -33,28 +43,26 @@ def settings_menu(paused: bool) -> InlineKeyboardMarkup:
 
 def marketplaces_menu(skinport_enabled: bool, bitskins_enabled: bool = False,
                       csfloat_enabled: bool = False) -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(
-            text=f"Skinport: {'вкл' if skinport_enabled else 'выкл'}",
-            callback_data="markets:toggle:skinport")],
-        [InlineKeyboardButton(
-            text=f"BitSkins: {'вкл' if bitskins_enabled else 'выкл'}",
-            callback_data="markets:toggle:bitskins")],
-        [InlineKeyboardButton(
-            text=f"CSFloat: {'вкл' if csfloat_enabled else 'выкл'}",
-            callback_data="markets:toggle:csfloat")],
-        [InlineKeyboardButton(text="Назад к настройкам", callback_data="menu:settings")],
-    ])
+    rows = []
+    for name, provider, enabled in (
+            ("Skinport", "skinport", skinport_enabled),
+            ("BitSkins", "bitskins", bitskins_enabled),
+            ("CSFloat", "csfloat", csfloat_enabled)):
+        state = "● ВКЛ" if enabled else "○ ВЫКЛ"
+        rows.append([InlineKeyboardButton(
+            text=f"{name}   {state}", callback_data=f"markets:toggle:{provider}")])
+    rows.append([InlineKeyboardButton(text="Назад к настройкам", callback_data="menu:settings")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 def admin_menu(stars_enabled: bool) -> InlineKeyboardMarkup:
     rows = [
         [InlineKeyboardButton(text="Участники", callback_data="admin:users"),
          InlineKeyboardButton(text="Приглашение", callback_data="admin:invite")],
-        [InlineKeyboardButton(text="Как выдать / продлить", callback_data="admin:usage:sub"),
-         InlineKeyboardButton(text="Как отозвать", callback_data="admin:usage:revoke")],
+        [InlineKeyboardButton(text="Выдать доступ", callback_data="admin:usage:sub"),
+         InlineKeyboardButton(text="Отозвать доступ", callback_data="admin:usage:revoke")],
     ]
     if stars_enabled:
-        rows.append([InlineKeyboardButton(text="Как вернуть Stars", callback_data="admin:usage:refund")])
+        rows.append([InlineKeyboardButton(text="Возврат Stars", callback_data="admin:usage:refund")])
     rows.append([InlineKeyboardButton(text="В главное меню", callback_data="menu:home")])
     return InlineKeyboardMarkup(inline_keyboard=rows)

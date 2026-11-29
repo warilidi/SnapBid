@@ -6,14 +6,17 @@ from datetime import datetime, timezone
 
 import aiohttp
 from aiogram import Bot
-from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+from aiogram.types import (InlineKeyboardButton, InlineKeyboardMarkup,
+                           LinkPreviewOptions)
 
 from access import Access
 from config import Config
+from ui import field, screen
 
 log = logging.getLogger("billing")
 INVOICE_TTL = 3600
 CHECK_EVERY = 10
+PREVIEW_OFF = LinkPreviewOptions(is_disabled=True)
 
 
 def date(ts: float) -> str:
@@ -58,7 +61,7 @@ class Billing:
     @property
     def offer(self) -> str:
         c = self.cfg
-        return f"Доступ на {c.sub_days} дн. — {c.sub_price} {c.sub_asset}"
+        return f"SnapBid · доступ на {c.sub_days} дней"
 
     async def invoice_url(self, user_id: int, name: str) -> str:
         if self.access.is_banned(user_id):
@@ -115,17 +118,36 @@ class Billing:
     async def notify(self, bot: Bot, invoice_id: int, user_id: int,
                      expires: float | None) -> None:
         if expires is None:
-            user_text = "Оплата получена, но доступ заблокирован. Напишите /paysupport."
-            admin_text = f"Оплата от заблокированного ID {user_id}, счёт {invoice_id}: проверьте возврат."
+            user_text = screen(
+                "Оплата получена",
+                "Оплата получена, доступ заблокирован. Напишите <code>/paysupport</code>.",
+                "Требуется проверка администратором")
+            admin_text = screen(
+                "Платёж заблокированного пользователя",
+                f"{field('ID', user_id)}<br/>{field('Счёт', invoice_id)}<br/><br/>"
+                "<i>Проверьте возврат и свяжитесь с пользователем.</i>")
         elif expires == float("inf"):
-            user_text = "Оплата получена, но у вас уже бессрочный доступ. Напишите /paysupport"
-            admin_text = f"Лишняя оплата: ID {user_id}, счёт {invoice_id}"
+            user_text = screen(
+                "Оплата не требуется",
+                "У вас уже бессрочный доступ. Напишите <code>/paysupport</code>.",
+                "Администратор проверит возврат")
+            admin_text = screen(
+                "Лишняя оплата",
+                f"{field('ID', user_id)}<br/>{field('Счёт', invoice_id)}")
         else:
-            user_text = f"Оплата получена. Доступ до {date(expires)}\nКоманды: /start"
-            admin_text = f"Оплата: ID {user_id}, счёт {invoice_id}"
+            user_text = screen(
+                "Оплата получена",
+                f"{field('Доступ до', date(expires))}<br/><br/>"
+                "<i>Откройте /start, чтобы настроить сигналы.</i>",
+                "Подписка активна")
+            admin_text = screen(
+                "Новый платёж Crypto Bot",
+                f"{field('ID', user_id)}<br/>{field('Счёт', invoice_id)}")
         for chat, text in ((user_id, user_text), (self.cfg.admin_id, admin_text)):
             try:
-                await bot.send_message(chat, text)
+                await bot.send_message(
+                    chat, text, parse_mode="HTML",
+                    link_preview_options=PREVIEW_OFF)
             except Exception as e:
                 log.warning("Не удалось уведомить %s: %s", chat, e)
 
@@ -139,5 +161,7 @@ class Billing:
 
 
 def pay_keyboard(url: str) -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(
-        inline_keyboard=[[InlineKeyboardButton(text="Оплатить в Crypto Bot", url=url)]])
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="Оплатить в Crypto Bot", url=url)],
+        [InlineKeyboardButton(text="В главное меню", callback_data="menu:home")],
+    ])

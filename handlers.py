@@ -3,36 +3,45 @@ import logging
 import math
 
 from aiogram import F, Router
+from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command, CommandObject, CommandStart
-from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
+from aiogram.types import (
+    CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOptions,
+    Message,
+)
 
 from access import Access, User, marketplace_currency
 from billing import Billing, date, pay_keyboard
 from keyboards import (
-    admin_menu, back_to_menu, main_menu, marketplaces_menu, settings_menu,
+    admin_menu, back_to_menu, main_menu, marketplaces_menu, settings_menu, status_menu,
 )
 from stars import Stars
 from stats import Stats
+from ui import escape, field, screen, status
 
 log = logging.getLogger("handlers")
 
-HELP = """Команды:
-/settings — мои фильтры
-/status — время работы и статистика
-/roi 12 — минимальная чистая прибыль, %
-/price 5 300 — диапазон цены лота
-/marketprice csfloat 5 300 — цена для площадки
-/marketfloat csfloat 0 0.5 — диапазон float для площадки
-/pause — остановить сигналы
-/resume — включить сигналы"""
+PREVIEW_OFF = LinkPreviewOptions(is_disabled=True)
 
-ADMIN_HELP = """
 
-Администратору:
-/invite — бесплатная одноразовая ссылка (бессрочно)
-/sub ID — выдать или продлить подписку
-/users — список участников
-/revoke ID — убрать участника"""
+async def reply(message: Message, text: str,
+                keyboard: InlineKeyboardMarkup | None = None) -> None:
+    await message.answer(
+        text, reply_markup=keyboard, parse_mode="HTML", link_preview_options=PREVIEW_OFF)
+
+
+async def edit(query: CallbackQuery, text: str,
+               keyboard: InlineKeyboardMarkup | None = None) -> None:
+    message = query.message
+    if not isinstance(message, Message):
+        return
+    try:
+        await query.bot.edit_message_text(
+            chat_id=message.chat.id, message_id=message.message_id, text=text,
+            reply_markup=keyboard, parse_mode="HTML", link_preview_options=PREVIEW_OFF)
+    except TelegramBadRequest as exc:
+        if "message is not modified" not in str(exc).lower():
+            raise
 
 
 def numbers(args: str | None, count: int) -> list[float] | None:
@@ -56,11 +65,31 @@ def build_router(access: Access, billing: Billing | None = None,
         return access.is_admin(m.from_user.id)
 
     def help_text(user_id: int) -> str:
-        user = access.get(user_id)
-        selling = stars or billing or access.cfg.sales_contact
-        buy = "\n/buy — продлить доступ" if selling and user and user.expires_at else ""
-        return HELP + buy + (ADMIN_HELP if access.is_admin(user_id) else "") + (
-            "\n/refund КОД — вернуть звёзды" if stars and access.is_admin(user_id) else "")
+        body = (
+            "<b>Быстрый старт</b>\n"
+            "1. Откройте «Площадки и фильтры».\n"
+            "2. Настройте ROI, цену и float.\n"
+            "3. Получайте только подтверждённые выгодные лоты.\n\n"
+            "<b>Основные команды</b>\n"
+            "<code>/settings</code> — персональные фильтры\n"
+            "<code>/status</code> — статистика мониторинга\n"
+            "<code>/roi 12</code> — минимальный ROI, %\n"
+            "<code>/price 5 300</code> — цена Skinport\n"
+            "<code>/marketprice csfloat 5 300</code> — цена площадки\n"
+            "<code>/marketfloat csfloat 0 0.5</code> — float площадки\n"
+            "<code>/pause</code> / <code>/resume</code> — сигналы")
+        if stars or billing or access.cfg.sales_contact:
+            body += "\n<code>/buy</code> — продлить доступ"
+        if access.is_admin(user_id):
+            body += (
+                "\n\n<b>Администрирование</b>\n"
+                "<code>/invite</code> — одноразовое приглашение\n"
+                "<code>/sub ID</code> — выдать доступ\n"
+                "<code>/users</code> — участники\n"
+                "<code>/revoke ID</code> — отозвать доступ")
+            if stars:
+                body += "\n<code>/refund КОД</code> — вернуть Stars"
+        return screen("Справка", body, "Всё управление — в одном меню")
 
     def home_keyboard(user_id: int) -> InlineKeyboardMarkup:
         user = access.get(user_id)
@@ -69,13 +98,34 @@ def build_router(access: Access, billing: Billing | None = None,
             user and user.expires_at is None)
         return main_menu(bool(user), can_buy, access.is_admin(user_id))
 
+    def home_text(user_id: int, title: str = "Главное меню") -> str:
+        user = access.get(user_id)
+        if user is None:
+            return screen("Доступ закрыт", "Откройте бота по действующей ссылке-приглашению.")
+        enabled = sum(
+            bool((settings := access.market_settings(user_id, provider)) and settings.enabled)
+            for provider in ("skinport", "bitskins", "csfloat"))
+        access_text = "бессрочно" if user.expires_at is None else f"до {date(user.expires_at)}"
+        body = (
+            f"Привет, <b>{escape(user.name)}</b>.\n\n"
+            f"{status(not user.paused, 'сигналы включены', 'сигналы на паузе')}\n"
+            f"{field('Активные площадки', f'{enabled} из 3')}\n"
+            f"{field('Минимальный ROI', f'{user.min_roi:.0%}')}\n"
+            f"{field('Базовый диапазон', f'{user.min_price:g}–{user.max_price:g} {access.cfg.currency}')}\n"
+            f"{field('Доступ', access_text)}\n\n"
+            "<i>Бот следит за рынком и присылает лот только после подтверждения.</i>")
+        return screen(title, body, "Ваш персональный мониторинг рынка")
+
     def settings_text(u: User) -> str:
-        return (
-            f"Мин. прибыль: {u.min_roi * 100:g}%\n"
-            f"Цена: {u.min_price:g}–{u.max_price:g} {access.cfg.currency}\n"
-            f"Сигналы: {'на паузе' if u.paused else 'включены'}\n"
-            f"Доступ: {'до ' + date(u.expires_at) if u.expires_at else 'бессрочно'}\n"
-            "Фильтры ROI и цены меняются командами /roi и /price.")
+        access_text = "бессрочно" if u.expires_at is None else f"до {date(u.expires_at)}"
+        body = (
+            f"<b>Сигналы: {'включены' if not u.paused else 'на паузе'}</b>\n"
+            f"{field('Минимальный ROI', f'{u.min_roi * 100:g}%')}\n"
+            f"{field('Диапазон Skinport', f'{u.min_price:g}–{u.max_price:g} {access.cfg.currency}')}\n"
+            f"{field('Доступ', access_text)}\n\n"
+            "<i>ROI: <code>/roi 12</code>\n"
+            "Цена Skinport: <code>/price 5 300</code></i>")
+        return screen("Настройки сигналов", body, "Персональные фильтры применяются только к вам")
 
     def marketplace_keyboard(user_id: int) -> InlineKeyboardMarkup:
         return marketplaces_menu(*[
@@ -84,73 +134,132 @@ def build_router(access: Access, billing: Billing | None = None,
         ])
 
     def marketplaces_text(user_id: int) -> str:
-        lines = ["Выберите площадку:"]
+        blocks = []
         for provider, name in (
-                ("bitskins", "BitSkins"),
-                ("csfloat", "CSFloat")):
+                ("skinport", "Skinport"), ("bitskins", "BitSkins"), ("csfloat", "CSFloat")):
             s = access.market_settings(user_id, provider)
-            if s:
-                wear = (f"; float {s.min_float:g}–{s.max_float:g}"
-                        if s.min_float is not None and s.max_float is not None else "")
-                lines.append(f"{name}: {s.min_price:g}–{s.max_price:g} "
-                             f"{marketplace_currency(provider, access.cfg)}{wear}")
-        lines.append("Цена: /marketprice csfloat 5 300; float: /marketfloat csfloat 0 0.5")
+            if not s:
+                continue
+            currency = marketplace_currency(provider, access.cfg)
+            wear = (f"{s.min_float:g}–{s.max_float:g}"
+                    if s.min_float is not None and s.max_float is not None else "без ограничений")
+            blocks.append(
+                f"<b>{name}</b>  {status(s.enabled, 'включена', 'выключена')}\n"
+                f"{field('Цена', f'{s.min_price:g}–{s.max_price:g} {currency}')}\n"
+                f"{field('Float', wear)}")
         user = access.get(user_id)
-        if user is not None:
-            lines.append(f"Мин. ROI: {user.min_roi:.0%} для всех площадок (/roi).")
-        lines.append("Для CSFloat используйте csfloat.")
-        return "\n".join(lines)
+        body = "\n\n".join(blocks)
+        body += (
+            f"\n\n{field('Общий ROI', f'{user.min_roi:.0%}' if user else '—')}\n"
+            "<i>Нажмите на площадку, чтобы включить или выключить её.\n"
+            "Цена: <code>/marketprice csfloat 5 300</code>\n"
+            "Float: <code>/marketfloat csfloat 0 0.5</code></i>")
+        return screen("Площадки и фильтры", body, "Каждый рынок настраивается отдельно")
+
+    def users_text() -> str:
+        users = access.users()
+        rows = []
+        size = 0
+        for u in users:
+            row = (
+                f"<code>{u.user_id}</code> — {escape(u.name)} · "
+                f"{'до ' + date(u.expires_at) if u.expires_at else 'бессрочно'}"
+                f"{' · пауза' if u.paused else ''}")
+            if size + len(row) > 3400:
+                break
+            rows.append(row)
+            size += len(row) + 5
+        if rows:
+            body = "<br/>".join(rows)
+        else:
+            body = "<i>Активных участников пока нет.</i>"
+        if len(rows) < len(users):
+            body += (f"<br/><br/><i>Показано {len(rows)} из {len(users)}. "
+                     "Список сокращён из-за лимита Telegram.</i>")
+        return screen("Участники", body, f"Всего: {len(users)}")
+
+    async def invite_text(me, code: str) -> str:
+        hours = access.cfg.invite_ttl // 3600
+        body = (
+            f"<code>https://t.me/{escape(me.username)}?start={escape(code)}</code>\n\n"
+            f"{field('Срок действия', f'{hours} ч.')}\n"
+            f"{field('Использование', 'одноразовое')}\n\n"
+            "<i>Доступ получит первый, кто откроет ссылку и нажмёт Start.</i>")
+        return screen("Приглашение создано", body, "Передайте ссылку новому участнику")
+
+    def status_text() -> str:
+        body = (f"<pre>{escape(stats.text())}</pre>" if stats else
+                "<i>Статистика пока недоступна.</i>")
+        return screen("Статус мониторинга", body, "Данные с момента запуска процесса")
 
     def purchase_text(user_id: int) -> tuple[str, InlineKeyboardMarkup | None]:
         if access.is_banned(user_id):
-            return "Доступ заблокирован. Обратитесь к администратору.", back_to_menu()
+            return screen("Доступ заблокирован", "Обратитесь к администратору."), back_to_menu()
         user = access.get(user_id)
         if user and user.expires_at is None:
-            return "У вас бессрочный доступ.", back_to_menu()
+            return screen("Подписка", "У вас бессрочный доступ.", "Ничего продлевать не нужно"), back_to_menu()
         if stars:
             return stars.offer(user_id, billing is not None)
         if billing:
-            extra = (f"\nПо поводу покупки пишите {access.cfg.sales_contact}"
+            extra = (f"\n{field('Менеджер', access.cfg.sales_contact)}"
                      if access.cfg.sales_contact else "")
-            return billing.offer + extra, InlineKeyboardMarkup(inline_keyboard=[
-                [InlineKeyboardButton(text="Согласен, оплатить", callback_data="buy")],
-                [InlineKeyboardButton(text="В главное меню", callback_data="menu:home")],
-            ])
+            body = (
+                f"{field('Срок доступа', f'{access.cfg.sub_days} дней')}\n"
+                f"{field('Стоимость', f'{access.cfg.sub_price} {access.cfg.sub_asset}')}"
+                f"{extra}\n\n<i>Оплата через Crypto Bot. Доступ откроется автоматически.</i>")
+            return screen("Подписка SnapBid", body, "Больше сигналов — больше возможностей"), InlineKeyboardMarkup(
+                inline_keyboard=[
+                    [InlineKeyboardButton(text="Перейти к оплате", callback_data="buy")],
+                    [InlineKeyboardButton(text="В главное меню", callback_data="menu:home")],
+                ])
         if access.cfg.sales_contact:
             return sales_text(user_id), back_to_menu()
-        return "Покупка сейчас недоступна.", back_to_menu()
+        return screen("Подписка", "Покупка сейчас недоступна."), back_to_menu()
 
-    async def send_invoice(user, chat: Message):
+    async def send_invoice(user, chat: Message, query: CallbackQuery | None = None):
         if access.is_banned(user.id):
-            return await chat.answer("Доступ заблокирован. Обратитесь к администратору.")
+            text = screen("Доступ заблокирован", "Обратитесь к администратору.")
+            return await (edit(query, text) if query else reply(chat, text))
         current = access.get(user.id)
         if current and current.expires_at is None:
-            return await chat.answer("У вас бессрочный доступ.")
+            text = screen("Подписка", "У вас бессрочный доступ.")
+            return await (edit(query, text) if query else reply(chat, text))
         try:
             url = await billing.invoice_url(user.id, user.full_name)
         except Exception as e:
             log.warning("Счёт не создан: %s", e)
-            return await chat.answer("Не удалось создать счёт, попробуйте позже.")
-        await chat.answer(
-            f"{billing.offer}\nСчёт действует 1 час. Доступ откроется после оплаты.",
-            reply_markup=pay_keyboard(url))
+            text = screen("Ошибка оплаты", "Не удалось создать счёт. Попробуйте позже.")
+            return await (edit(query, text) if query else reply(chat, text))
+        body = (
+            f"{field('Срок доступа', f'{billing.cfg.sub_days} дней')}\n"
+            f"{field('Стоимость', f'{billing.cfg.sub_price} {billing.cfg.sub_asset}')}\n\n"
+            "<i>Счёт действует 1 час. Доступ откроется автоматически после оплаты.</i>")
+        text = screen("Счёт создан", body, "Остался только один шаг")
+        keyboard = pay_keyboard(url)
+        if query:
+            return await edit(query, text, keyboard)
+        await reply(chat, text, keyboard)
 
     def sales_text(user_id: int) -> str:
         c = access.cfg
-        return (f"Подписка на {c.sub_days} дн. — {c.sub_price} $.\n"
-                f"По поводу покупки пишите {c.sales_contact}\n"
-                f"Ваш ID: {user_id} (отправьте его при покупке)")
+        body = (
+            f"{field('Срок доступа', f'{c.sub_days} дней')}\n"
+            f"{field('Стоимость', f'{c.sub_price} $')}\n"
+            f"{field('Менеджер', c.sales_contact)}\n"
+            f"{field('Ваш ID', user_id)}\n\n"
+            "<i>Отправьте ID менеджеру при оформлении подписки.</i>")
+        return screen("Подписка SnapBid", body, "Персональные сигналы о выгодных лотах CS2")
 
     if access.cfg.sales_contact and not billing:
         @router.message(Command("buy"))
         async def buy_manual(m: Message):
             uid = m.from_user.id
             if access.is_banned(uid):
-                return await m.answer("Доступ заблокирован. Обратитесь к администратору.")
+                return await reply(m, screen("Доступ заблокирован", "Обратитесь к администратору."))
             user = access.get(uid)
             if user and user.expires_at is None:
-                return await m.answer("У вас бессрочный доступ.")
-            await m.answer(sales_text(uid), reply_markup=back_to_menu())
+                return await reply(m, screen("Подписка", "У вас бессрочный доступ."))
+            await reply(m, sales_text(uid), back_to_menu())
 
     if billing:
         @router.message(Command("buy"))
@@ -162,7 +271,7 @@ def build_router(access: Access, billing: Billing | None = None,
             if not isinstance(q.message, Message) or q.message.chat.type != "private":
                 return await q.answer("Сообщение устарело. Нажмите /start.", show_alert=True)
             await q.answer()
-            await send_invoice(q.from_user, q.message)
+            await send_invoice(q.from_user, q.message, q)
 
     if stars or billing or access.cfg.sales_contact:
         @router.message(Command("support", "paysupport"))
@@ -170,39 +279,37 @@ def build_router(access: Access, billing: Billing | None = None,
             text = (m.text or "").partition(" ")[2].strip()
             if not text:
                 contact = access.cfg.sales_contact
-                return await m.answer(
-                    "Опишите вопрос после команды: /paysupport текст"
-                    + (f"\nИли напишите {contact}" if contact else "")
-                    + "\nПоддержка Telegram с покупками в этом боте не помогает.")
+                body = (
+                    "Опишите вопрос после команды: <code>/paysupport текст</code>"
+                    + (f"\n{field('Менеджер', contact)}" if contact else "")
+                    + "\n\n<i>Поддержка Telegram с покупками в этом боте не помогает.</i>")
+                return await reply(m, screen("Поддержка", body))
             await m.bot.send_message(
                 access.cfg.admin_id,
-                f"Поддержка от ID {m.from_user.id} ({m.from_user.full_name}):\n{text[:3000]}")
-            await m.answer("Сообщение передано администратору.")
+                screen("Новый вопрос", f"{field('ID', m.from_user.id)}\n"
+                        f"{field('Пользователь', m.from_user.full_name)}\n\n"
+                        f"<pre>{escape(text[:3000])}</pre>"),
+                parse_mode="HTML", link_preview_options=PREVIEW_OFF)
+            await reply(m, screen("Сообщение отправлено", "Администратор получил ваш вопрос."))
 
     @router.message(CommandStart())
     async def start(m: Message, command: CommandObject):
         uid = m.from_user.id
         if access.get(uid):
-            await m.answer(help_text(uid), reply_markup=home_keyboard(uid))
-        elif command.args and access.redeem(command.args, uid, m.from_user.full_name):
-            await m.answer("Доступ открыт.\n\n" + help_text(uid),
-                           reply_markup=home_keyboard(uid))
+            return await reply(m, home_text(uid), home_keyboard(uid))
+        if command.args and access.redeem(command.args, uid, m.from_user.full_name):
+            await reply(m, home_text(uid, "Доступ открыт"), home_keyboard(uid))
             await m.bot.send_message(
                 access.cfg.admin_id,
-                f"Новый участник: {m.from_user.full_name} (ID {uid})")
-        elif access.is_banned(uid):
-            await m.answer("Доступ заблокирован. Обратитесь к администратору.")
-        elif stars:
+                screen("Новый участник", f"{field('Имя', m.from_user.full_name)}\n"
+                        f"{field('ID', uid)}"), parse_mode="HTML")
+            return
+        if access.is_banned(uid):
+            return await reply(m, screen("Доступ заблокирован", "Обратитесь к администратору."))
+        if stars or billing or access.cfg.sales_contact:
             text, keyboard = purchase_text(uid)
-            await m.answer(text, reply_markup=keyboard)
-        elif billing:
-            text, keyboard = purchase_text(uid)
-            await m.answer(text, reply_markup=keyboard)
-        elif access.cfg.sales_contact:
-            text, keyboard = purchase_text(uid)
-            await m.answer(text, reply_markup=keyboard)
-        else:
-            await m.answer("Нет доступа.")
+            return await reply(m, text, keyboard)
+        await reply(m, screen("Доступ закрыт", "Нет доступа."))
 
     @router.callback_query(F.data == "menu:home")
     async def menu_home(q: CallbackQuery):
@@ -214,10 +321,10 @@ def build_router(access: Access, billing: Billing | None = None,
             return
         await q.answer()
         if access.get(uid):
-            text = help_text(uid)
+            await edit(q, home_text(uid), home_keyboard(uid))
         else:
-            text, _ = purchase_text(uid)
-        await q.bot.send_message(uid, text, reply_markup=home_keyboard(uid))
+            text, keyboard = purchase_text(uid)
+            await edit(q, text, keyboard)
 
     @router.callback_query(F.data == "menu:buy")
     async def menu_buy(q: CallbackQuery):
@@ -229,7 +336,7 @@ def build_router(access: Access, billing: Billing | None = None,
                                   show_alert=True)
         await q.answer()
         text, keyboard = purchase_text(uid)
-        await q.bot.send_message(uid, text, reply_markup=keyboard)
+        await edit(q, text, keyboard)
 
     @router.callback_query(F.data == "menu:status")
     async def menu_status(q: CallbackQuery):
@@ -238,9 +345,7 @@ def build_router(access: Access, billing: Billing | None = None,
         if not access.get(q.from_user.id):
             return await q.answer("Доступ закрыт.", show_alert=True)
         await q.answer()
-        await q.bot.send_message(
-            q.from_user.id, stats.text() if stats else "Статистика недоступна.",
-            reply_markup=home_keyboard(q.from_user.id))
+        await edit(q, status_text(), status_menu())
 
     @router.callback_query(F.data == "menu:settings")
     async def menu_settings(q: CallbackQuery):
@@ -250,9 +355,7 @@ def build_router(access: Access, billing: Billing | None = None,
         if user is None:
             return await q.answer("Доступ закрыт.", show_alert=True)
         await q.answer()
-        await q.bot.send_message(
-            q.from_user.id, settings_text(user),
-            reply_markup=settings_menu(user.paused))
+        await edit(q, settings_text(user), settings_menu(user.paused))
 
     @router.callback_query(F.data == "markets:open")
     async def menu_markets(q: CallbackQuery):
@@ -262,9 +365,7 @@ def build_router(access: Access, billing: Billing | None = None,
         if user is None:
             return await q.answer("Доступ закрыт.", show_alert=True)
         await q.answer()
-        await q.bot.send_message(
-            user.user_id, marketplaces_text(user.user_id),
-            reply_markup=marketplace_keyboard(user.user_id))
+        await edit(q, marketplaces_text(user.user_id), marketplace_keyboard(user.user_id))
 
     @router.callback_query(F.data.in_({
         "markets:toggle:skinport", "markets:toggle:dmarket",
@@ -284,9 +385,7 @@ def build_router(access: Access, billing: Billing | None = None,
         except ValueError as exc:
             return await q.answer(str(exc), show_alert=True)
         await q.answer("Настройки площадки обновлены.")
-        await q.bot.send_message(
-            user.user_id, marketplaces_text(user.user_id),
-            reply_markup=marketplace_keyboard(user.user_id))
+        await edit(q, marketplaces_text(user.user_id), marketplace_keyboard(user.user_id))
 
     @router.callback_query(F.data == "markets:filters:dmarket")
     async def menu_dmarket_filters(q: CallbackQuery):
@@ -307,8 +406,7 @@ def build_router(access: Access, billing: Billing | None = None,
         if user is None:
             return await q.answer("Доступ истёк.", show_alert=True)
         await q.answer("Сигналы поставлены на паузу." if paused else "Сигналы включены.")
-        await q.bot.send_message(
-            q.from_user.id, settings_text(user), reply_markup=settings_menu(user.paused))
+        await edit(q, settings_text(user), settings_menu(user.paused))
 
     @router.callback_query(F.data == "menu:admin")
     async def menu_admin(q: CallbackQuery):
@@ -317,9 +415,12 @@ def build_router(access: Access, billing: Billing | None = None,
         if not access.is_admin(q.from_user.id):
             return await q.answer("Недостаточно прав.", show_alert=True)
         await q.answer()
-        await q.bot.send_message(
-            q.from_user.id, "Администрирование доступа:",
-            reply_markup=admin_menu(bool(stars)))
+        body = (
+            f"{field('Участников', len(access.users()))}\n"
+            f"{field('Платёжная система', 'Telegram Stars' if stars else 'не подключена')}\n\n"
+            "<i>Управление доступом, приглашениями и возвратами.</i>")
+        await edit(q, screen("Админ-панель", body, "Управление сообществом SnapBid"),
+                   admin_menu(bool(stars)))
 
     @router.callback_query(F.data == "admin:users")
     async def menu_users(q: CallbackQuery):
@@ -328,12 +429,7 @@ def build_router(access: Access, billing: Billing | None = None,
         if not access.is_admin(q.from_user.id):
             return await q.answer("Недостаточно прав.", show_alert=True)
         await q.answer()
-        text = "\n".join(
-            f"{u.user_id} — {u.name}, "
-            f"{'до ' + date(u.expires_at) if u.expires_at else 'бессрочно'}"
-            f"{' (пауза)' if u.paused else ''}" for u in access.users())[:4000]
-        await q.bot.send_message(q.from_user.id, text or "Активных участников нет.",
-                                 reply_markup=back_to_menu())
+        await edit(q, users_text(), admin_menu(bool(stars)))
 
     @router.callback_query(F.data == "admin:invite")
     async def menu_invite(q: CallbackQuery):
@@ -341,15 +437,9 @@ def build_router(access: Access, billing: Billing | None = None,
             return await q.answer("Сообщение устарело. Нажмите /start.", show_alert=True)
         if not access.is_admin(q.from_user.id):
             return await q.answer("Недостаточно прав.", show_alert=True)
-        await q.answer()
+        await q.answer("Одноразовая ссылка создана.")
         me = await q.bot.me()
-        code = access.create_invite()
-        hours = access.cfg.invite_ttl // 3600
-        await q.bot.send_message(
-            q.from_user.id,
-            f"https://t.me/{me.username}?start={code}\n"
-            f"Одноразовая, действует {hours} ч. Доступ получит первый, кто нажмёт Start.",
-            reply_markup=back_to_menu())
+        await edit(q, await invite_text(me, access.create_invite()), admin_menu(bool(stars)))
 
     @router.callback_query(F.data.in_({
         "admin:usage:sub", "admin:usage:revoke", "admin:usage:refund"}))
@@ -360,14 +450,18 @@ def build_router(access: Access, billing: Billing | None = None,
             return await q.answer("Недостаточно прав.", show_alert=True)
         if q.data == "admin:usage:refund" and not stars:
             return await q.answer("Возврат Stars сейчас недоступен.", show_alert=True)
-        messages = {
-            "admin:usage:sub": "Выдать или продлить доступ: /sub ID",
-            "admin:usage:revoke": "Отозвать доступ: /revoke ID",
-            "admin:usage:refund": "Вернуть Stars и списать дни: /refund КОД",
+        details = {
+            "admin:usage:sub": ("Выдача доступа", "/sub USER_ID",
+                                "Выдать или продлить подписку на настроенный срок."),
+            "admin:usage:revoke": ("Отзыв доступа", "/revoke USER_ID",
+                                   "Новые сигналы перестанут приходить сразу после отзыва."),
+            "admin:usage:refund": ("Возврат Stars", "/refund CHARGE_ID",
+                                   "Вернуть платёж и списать выданный срок доступа."),
         }
+        title, command, note = details[q.data]
         await q.answer()
-        await q.bot.send_message(
-            q.from_user.id, messages[q.data], reply_markup=back_to_menu())
+        body = (f"{field('Формат команды', command)}<br/><br/><i>{note}</i>")
+        await edit(q, screen(title, body, "Инструменты администратора"), admin_menu(bool(stars)))
 
     @router.callback_query()
     async def stale_callback(q: CallbackQuery):
@@ -377,71 +471,84 @@ def build_router(access: Access, billing: Billing | None = None,
     @router.message(Command("invite"), admin)
     async def invite(m: Message):
         me = await m.bot.me()
-        code = access.create_invite()
-        hours = access.cfg.invite_ttl // 3600
-        await m.answer(
-            f"https://t.me/{me.username}?start={code}\n"
-            f"Одноразовая, действует {hours} ч. Доступ получит первый, кто нажмёт Start.")
+        await reply(m, await invite_text(me, access.create_invite()), admin_menu(bool(stars)))
 
     @router.message(Command("sub"), admin)
     async def subscribe(m: Message, command: CommandObject):
         arg = (command.args or "").strip()
         if not (arg.isascii() and arg.isdecimal() and 0 < int(arg) < 2**53):
-            return await m.answer("Пример: /sub 123456789")
+            return await reply(m, screen(
+                "Выдача доступа", "Неверный ID.<br/><br/>Пример: <code>/sub 123456789</code>"))
         uid = int(arg)
         expires = access.subscribe(uid, access.cfg.sub_days)
         if expires == float("inf"):
-            return await m.answer("У этого ID уже бессрочный доступ.")
-        await m.answer(f"ID {uid}: подписка до {date(expires)}")
+            return await reply(m, screen(
+                "Выдача доступа", "У этого ID уже бессрочный доступ."))
+        await reply(m, screen(
+            "Доступ выдан", f"ID <code>{uid}</code>: подписка до {escape(date(expires))}",
+            "Участник получит уведомление"), admin_menu(bool(stars)))
         try:
             await m.bot.send_message(
-                uid, f"Подписка активна до {date(expires)}\nКоманды: /start")
+                uid, screen("Подписка активна", f"{field('Действует до', date(expires))}",
+                            "Команды и настройки: /start"), parse_mode="HTML",
+                link_preview_options=PREVIEW_OFF)
         except Exception as e:
             log.warning("Не удалось уведомить %s: %s", uid, e)
-            await m.answer("Уведомить не удалось: пусть участник откроет бота и нажмёт Start.")
+            await reply(m, screen(
+                "Уведомление не доставлено",
+                "Пусть участник откроет бота и нажмёт Start."))
 
     @router.message(Command("users"), admin)
     async def users(m: Message):
-        await m.answer("\n".join(
-            f"{u.user_id} — {u.name}, "
-            f"{'до ' + date(u.expires_at) if u.expires_at else 'бессрочно'}"
-            f"{' (пауза)' if u.paused else ''}" for u in access.users())[:4000],
-                       reply_markup=back_to_menu())
+        await reply(m, users_text(), admin_menu(bool(stars)))
 
     @router.message(Command("revoke"), admin)
     async def revoke(m: Message, command: CommandObject):
         arg = (command.args or "").strip()
         ok = (arg.isascii() and arg.isdecimal() and 0 < int(arg) < 2**53
               and access.revoke(int(arg)))
-        await m.answer("Доступ отозван." if ok else "Не найдено. Пример: /revoke 123456789")
+        if ok:
+            text = screen("Доступ отозван", f"ID <code>{escape(arg)}</code> больше не получает сигналы.")
+        else:
+            text = screen(
+                "Пользователь не найден", "Не найдено. Пример: <code>/revoke 123456789</code>")
+        await reply(m, text, admin_menu(bool(stars)))
 
     @router.message(Command("settings"), allowed)
     async def settings(m: Message):
         u = access.get(m.from_user.id)
         if u is None:
-            return await m.answer("Доступ закрыт.")
-        await m.answer(settings_text(u), reply_markup=settings_menu(u.paused))
+            return await reply(m, screen("Доступ закрыт", "Нет доступа."))
+        await reply(m, settings_text(u), settings_menu(u.paused))
 
     @router.message(Command("status"), allowed)
-    async def status(m: Message):
-        await m.answer(stats.text() if stats else "Статистика недоступна.",
-                       reply_markup=home_keyboard(m.from_user.id))
+    async def status_command(m: Message):
+        await reply(m, status_text(), status_menu())
 
     @router.message(Command("roi"), allowed)
     async def roi(m: Message, command: CommandObject):
         v = numbers(command.args, 1)
         if not v or not 1 <= v[0] <= 500:
-            return await m.answer("Пример: /roi 12 (от 1 до 500)")
+            return await reply(m, screen(
+                "Настройка ROI", "Пример: <code>/roi 12</code><br/>Допустимо: от 1 до 500."))
         access.set_roi(m.from_user.id, v[0] / 100)
-        await m.answer(f"Минимальная прибыль: {v[0]:g}%")
+        user = access.get(m.from_user.id)
+        await reply(m, screen(
+            "Настройка обновлена", f"Минимальная прибыль: <b>{v[0]:g}%</b>"),
+            settings_menu(user.paused) if user else None)
 
     @router.message(Command("price"), allowed)
     async def price(m: Message, command: CommandObject):
         v = numbers(command.args, 2)
         if not v or v[0] >= v[1]:
-            return await m.answer("Пример: /price 5 300")
+            return await reply(m, screen(
+                "Диапазон Skinport", "Пример: <code>/price 5 300</code>"))
         access.set_price(m.from_user.id, *v)
-        await m.answer(f"Цена: {v[0]:g}–{v[1]:g} {access.cfg.currency}")
+        user = access.get(m.from_user.id)
+        await reply(m, screen(
+            "Настройка обновлена",
+            f"Цена: <b>{v[0]:g}–{v[1]:g} {escape(access.cfg.currency)}</b>"),
+            settings_menu(user.paused) if user else None)
 
     @router.message(Command("marketprice", "marketfloat"), allowed)
     async def market_filter(m: Message, command: CommandObject):
@@ -451,21 +558,28 @@ def build_router(access: Access, billing: Billing | None = None,
         if (provider in providers and command.command == "marketfloat"
                 and args.strip().lower() == "off"):
             access.clear_market_float(m.from_user.id, provider)
-            return await m.answer(f"{provider}: фильтр float выключен")
+            return await reply(m, screen(
+                "Фильтр обновлён", f"{escape(provider)}: фильтр float выключен."))
         values = numbers(args, 2)
         if provider not in providers or not values or values[0] >= values[1]:
-            return await m.answer(f"Пример: /{command.command} csfloat "
-                                  + ("5 300" if command.command == "marketprice" else "0 0.5"))
+            example = ("5 300" if command.command == "marketprice" else "0 0.5")
+            return await reply(m, screen(
+                "Фильтр площадки",
+                f"Пример: <code>/{command.command} csfloat {example}</code>"))
         try:
             if command.command == "marketprice":
                 access.set_market_price(m.from_user.id, provider, *values)
                 unit = " " + marketplace_currency(provider, access.cfg)
+                label = "Цена"
             else:
                 access.set_market_float(m.from_user.id, provider, *values)
                 unit = " float"
+                label = "Float"
         except ValueError:
-            return await m.answer("Неверный диапазон.")
-        await m.answer(f"{provider}: {values[0]:g}–{values[1]:g}{unit}")
+            return await reply(m, screen("Ошибка диапазона", "Неверный диапазон."))
+        await reply(m, screen(
+            "Настройка обновлена",
+            f"{escape(provider)}: <b>{label} {values[0]:g}–{values[1]:g}{escape(unit)}</b>"))
 
     @router.message(Command("pause", "resume"), allowed)
     async def pause(m: Message, command: CommandObject):
@@ -473,12 +587,11 @@ def build_router(access: Access, billing: Billing | None = None,
         access.set_paused(m.from_user.id, paused)
         user = access.get(m.from_user.id)
         if user is None:
-            return await m.answer("Доступ закрыт.")
-        await m.answer("Сигналы на паузе." if paused else "Сигналы включены.",
-                       reply_markup=settings_menu(user.paused))
+            return await reply(m, screen("Доступ закрыт", "Нет доступа."))
+        await reply(m, settings_text(user), settings_menu(user.paused))
 
     @router.message(allowed)
     async def fallback(m: Message):
-        await m.answer(help_text(m.from_user.id), reply_markup=home_keyboard(m.from_user.id))
+        await reply(m, help_text(m.from_user.id), home_keyboard(m.from_user.id))
 
     return router
