@@ -101,6 +101,12 @@ def net_profit(buy: float, sell: float, cfg: Config) -> float:
     return sell * (1 - seller_fee(sell, cfg)) - buy
 
 
+def csfloat_net_profit(buy: float, sell: float, cfg: Config) -> float:
+    if not 0 <= cfg.csfloat_fee < 1:
+        raise ValueError("CSFLOAT_FEE must be between 0 and 1")
+    return sell * (1 - cfg.csfloat_fee) - buy
+
+
 def check(sale: dict, book: PriceBook, cfg: Config) -> tuple[Signal | None, str]:
     """Возвращает сигнал или причину, по которой лот отсеян."""
     if sale.get("saleStatus") != "listed" or sale.get("saleType") != "public":
