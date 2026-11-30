@@ -1,13 +1,14 @@
 """Продажа подписки за Telegram Stars (валюта XTR)."""
 import logging
 import time
+from decimal import Decimal, ROUND_HALF_UP
 
 from aiogram import F, Router
 from aiogram.filters import Command, CommandObject
 from aiogram.types import (CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup,
                            LabeledPrice, LinkPreviewOptions, Message, PreCheckoutQuery)
 
-from access import Access
+from access import Access, Promo
 from billing import date
 from ui import escape, field, screen
 
@@ -33,24 +34,73 @@ class Stars:
             return "У вас уже бессрочный доступ."
         return None
 
+    def quote(self, user_id: int) -> tuple[int, Promo | None]:
+        promo = self.access.active_promo(user_id)
+        amount = self.cfg.stars_price
+        if promo:
+            amount = int((Decimal(amount) * (100 - promo.percent) / 100).quantize(
+                Decimal("1"), rounding=ROUND_HALF_UP))
+            amount = max(1, amount)
+        return amount, promo
+
+    def payload(self, user_id: int) -> str:
+        promo = self.access.active_promo(user_id)
+        code = promo.code if promo else "-"
+        return f"sub:{user_id}:{self.cfg.sub_days}:{code}"
+
+    def payload_info(self, user_id: int, payload: str) -> tuple[int, str | None] | None:
+        parts = payload.split(":")
+        if len(parts) == 3:
+            prefix, uid, days, code = *parts, None
+        elif len(parts) == 4:
+            prefix, uid, days, code = parts
+            code = None if code == "-" else code
+        else:
+            return None
+        try:
+            valid = (prefix == "sub" and int(uid) == user_id
+                     and int(days) == self.cfg.sub_days and int(days) > 0)
+        except ValueError:
+            return None
+        return (int(days), code) if valid else None
+
     def offer(self, user_id: int, crypto: bool) -> tuple[str, InlineKeyboardMarkup]:
         c = self.cfg
+        price, promo = self.quote(user_id)
         body = (
             f"{field('Срок доступа', f'{c.sub_days} дней')}\n"
-            f"{field('Telegram Stars', f'{c.stars_price} Stars · оплата прямо в Telegram')}")
-        if c.sales_contact:
+            f"{field('Telegram Stars', f'{price} Stars · оплата прямо в Telegram')}")
+        if promo:
             body += (
-                f"\n{field('Альтернативная оплата', f'{c.sub_price} {c.sub_asset}')}\n"
+                f"\n{field('Промокод', promo.code)}\n"
+                f"{field('Скидка', f'−{promo.percent}%')}\n"
+                f"{field('Базовая стоимость', f'{c.stars_price} Stars')}")
+        if c.sales_contact:
+            crypto_price = c.sub_price
+            if promo and crypto:
+                crypto_price = format(max(
+                    Decimal("0.01"),
+                    (Decimal(c.sub_price) * (100 - promo.percent) / 100).quantize(
+                        Decimal("0.01"), rounding=ROUND_HALF_UP)), "f")
+            body += (
+                f"\n{field('Альтернативная оплата', f'{crypto_price} {c.sub_asset}')}\n"
                 f"{field('Менеджер', c.sales_contact)}\n"
                 f"{field('Ваш ID', user_id)}")
         body += (
             "\n\n<i>Автопродления нет. Нажимая кнопку оплаты, "
             "вы соглашаетесь с условиями подписки.</i>")
         rows = [[InlineKeyboardButton(
-            text=f"Оплатить {c.stars_price} Stars", callback_data="stars")]]
+            text=f"Оплатить {price} Stars", callback_data="stars")]]
         if crypto:
+            crypto_price = c.sub_price
+            if promo:
+                crypto_price = format(max(
+                    Decimal("0.01"),
+                    (Decimal(c.sub_price) * (100 - promo.percent) / 100).quantize(
+                        Decimal("0.01"), rounding=ROUND_HALF_UP)), "f")
             rows.append([InlineKeyboardButton(
-                text=f"Оплатить {c.sub_price} {c.sub_asset}", callback_data="buy")])
+                text=f"Оплатить {crypto_price} {c.sub_asset}", callback_data="buy")])
+        rows.append([InlineKeyboardButton(text="Промокод", callback_data="menu:promo")])
         rows.append([InlineKeyboardButton(text="Условия подписки", callback_data="menu:terms")])
         rows.append([InlineKeyboardButton(text="В главное меню", callback_data="menu:home")])
         return (
@@ -78,13 +128,20 @@ class Stars:
         return screen("Условия подписки", body, "Пожалуйста, прочитайте перед оплатой")
 
     def check(self, user_id: int, payload: str, currency: str, amount: int) -> str | None:
-        expected = f"sub:{user_id}:{self.cfg.sub_days}"
-        if payload != expected or currency != "XTR" or amount != self.cfg.stars_price:
+        info = self.payload_info(user_id, payload)
+        if not info:
             return "Счёт устарел. Отправьте /buy и оплатите новый."
+        _, promo_code = info
+        price, promo = self.quote(user_id)
+        if promo_code != (promo.code if promo else None):
+            return "Промокод изменился. Отправьте /buy и оплатите новый."
+        if currency != "XTR" or amount != price:
+            return "Сумма счёта не совпадает. Отправьте /buy и оплатите новый."
         return self.refusal(user_id)
 
     def settle(self, charge_id: str, user_id: int, name: str, amount: int,
-               days: int, grant_access: bool = True) -> float | bool | None:
+               days: int, grant_access: bool = True,
+               promo_code: str | None = None) -> float | bool | None:
         """False: duplicate; None: no access granted; inf: existing permanent access."""
         with self.db:  # запись о платеже и доступ меняются вместе
             cur = self.db.execute(
@@ -94,7 +151,10 @@ class Stars:
                 return False
             if not grant_access or self.access.is_banned(user_id):
                 return None
-            return self.access.grant(user_id, name, days)
+            expires = self.access.grant(user_id, name, days)
+            if expires != FOREVER:
+                self.access.consume_promo(user_id, promo_code)
+            return expires
 
     def payment(self, charge_id: str) -> tuple[int, int, str] | None:
         return self.db.execute(
@@ -124,14 +184,11 @@ def build_stars_router(stars: Stars, crypto: bool = False) -> Router:
         p, uid = m.successful_payment, m.from_user.id
         charge = p.telegram_payment_charge_id
         error = stars.check(uid, p.invoice_payload, p.currency, p.total_amount)
-        try:
-            prefix, payload_uid, payload_days = p.invoice_payload.split(":")
-            days = int(payload_days) if prefix == "sub" and int(payload_uid) == uid else 0
-        except (AttributeError, TypeError, ValueError):
-            days = 0
+        info = stars.payload_info(uid, p.invoice_payload)
+        days, promo_code = info if info else (0, None)
         result = stars.settle(
             charge, uid, m.from_user.full_name, p.total_amount, days,
-            grant_access=error is None and days > 0)
+            grant_access=error is None and days > 0, promo_code=promo_code)
         if result is False:
             return
         if result is None or result == FOREVER:
@@ -216,11 +273,12 @@ def build_stars_router(stars: Stars, crypto: bool = False) -> Router:
             await q.answer(error, show_alert=True)
             return
         await q.answer()
+        price, _ = stars.quote(uid)
         await q.bot.send_invoice(
             chat_id=uid, title=f"Подписка на {cfg.sub_days} дн.",
             description=f"Сигналы о лотах на {cfg.sub_days} дн. Прибыль не гарантирована.",
-            payload=f"sub:{uid}:{cfg.sub_days}", provider_token="", currency="XTR",
-            prices=[LabeledPrice(label=f"{cfg.sub_days} дн.", amount=cfg.stars_price)])
+            payload=stars.payload(uid), provider_token="", currency="XTR",
+            prices=[LabeledPrice(label=f"{cfg.sub_days} дн.", amount=price)])
 
     async def admin(m: Message) -> bool:
         return stars.access.is_admin(m.from_user.id)

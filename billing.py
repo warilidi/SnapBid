@@ -2,14 +2,16 @@
 import asyncio
 import logging
 import time
+from dataclasses import dataclass
 from datetime import datetime, timezone
+from decimal import Decimal, ROUND_HALF_UP
 
 import aiohttp
 from aiogram import Bot
 from aiogram.types import (InlineKeyboardButton, InlineKeyboardMarkup,
                            LinkPreviewOptions)
 
-from access import Access
+from access import Access, Promo
 from config import Config
 from ui import field, screen
 
@@ -21,6 +23,13 @@ PREVIEW_OFF = LinkPreviewOptions(is_disabled=True)
 
 def date(ts: float) -> str:
     return datetime.fromtimestamp(ts, timezone.utc).strftime("%d.%m.%Y %H:%M UTC")
+
+
+@dataclass(frozen=True)
+class BillingQuote:
+    base_amount: str
+    amount: str
+    promo: Promo | None
 
 
 class CryptoPay:
@@ -57,32 +66,55 @@ class Billing:
             self.db.execute("""CREATE TABLE IF NOT EXISTS invoices (
                 invoice_id INTEGER PRIMARY KEY, user_id INTEGER, name TEXT,
                 days INTEGER, url TEXT, status TEXT, created REAL)""")
+            columns = {r[1] for r in self.db.execute("PRAGMA table_info(invoices)")}
+            if "promo_code" not in columns:
+                self.db.execute("ALTER TABLE invoices ADD COLUMN promo_code TEXT")
+            if "amount" not in columns:
+                self.db.execute("ALTER TABLE invoices ADD COLUMN amount TEXT")
 
     @property
     def offer(self) -> str:
         c = self.cfg
         return f"SnapBid · доступ на {c.sub_days} дней"
 
+    def quote(self, user_id: int) -> BillingQuote:
+        promo = self.access.active_promo(user_id)
+        base = Decimal(self.cfg.sub_price)
+        amount = base
+        if promo:
+            amount = (base * (100 - promo.percent) / 100).quantize(
+                Decimal("0.01"), rounding=ROUND_HALF_UP)
+            amount = max(amount, Decimal("0.01"))
+        return BillingQuote(format(base, "f"), format(amount, "f"), promo)
+
     async def invoice_url(self, user_id: int, name: str) -> str:
         if self.access.is_banned(user_id):
             raise PermissionError("Доступ заблокирован")
+        quote = self.quote(user_id)
+        promo_code = quote.promo.code if quote.promo else None
         async with self.lock:  # двойное нажатие не создаёт два счёта
             row = self.db.execute(
                 "SELECT url FROM invoices WHERE user_id = ? AND status = 'pending' "
-                "AND created > ?", (user_id, time.time() - INVOICE_TTL + 300)).fetchone()
+                "AND created > ? AND promo_code IS ?",
+                (user_id, time.time() - INVOICE_TTL + 300, promo_code)).fetchone()
             if row:
                 return row[0]
+            description = self.offer
+            if quote.promo:
+                description += f" · {quote.promo.code} (−{quote.promo.percent}%)"
             invoice = await self.api.create_invoice(
                 currency_type="crypto", asset=self.cfg.sub_asset,
-                amount=self.cfg.sub_price, description=self.offer,
+                amount=quote.amount, description=description,
                 payload=str(user_id), expires_in=INVOICE_TTL,
                 allow_anonymous=False)
             url = invoice["bot_invoice_url"]
             with self.db:
                 self.db.execute(
-                    "INSERT INTO invoices VALUES (?, ?, ?, ?, ?, 'pending', ?)",
+                    "INSERT INTO invoices "
+                    "(invoice_id, user_id, name, days, url, status, created, promo_code, amount) "
+                    "VALUES (?, ?, ?, ?, ?, 'pending', ?, ?, ?)",
                     (invoice["invoice_id"], user_id, name, self.cfg.sub_days,
-                     url, time.time()))
+                     url, time.time(), promo_code, quote.amount))
             return url
 
     def settle(self, invoice_id: int) -> tuple[int, float | None] | None:
@@ -93,12 +125,15 @@ class Billing:
                 "WHERE invoice_id = ? AND status = 'pending'", (invoice_id,))
             if cur.rowcount != 1:
                 return None
-            user_id, name, days = self.db.execute(
-                "SELECT user_id, name, days FROM invoices WHERE invoice_id = ?",
+            user_id, name, days, promo_code = self.db.execute(
+                "SELECT user_id, name, days, promo_code FROM invoices WHERE invoice_id = ?",
                 (invoice_id,)).fetchone()
             if self.access.is_banned(user_id):
                 return user_id, None
-            return user_id, self.access.grant(user_id, name, days)
+            expires = self.access.grant(user_id, name, days)
+            if expires != float("inf"):
+                self.access.consume_promo(user_id, promo_code)
+            return user_id, expires
 
     async def check(self, bot: Bot) -> None:
         ids = [r[0] for r in self.db.execute(

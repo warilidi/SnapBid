@@ -120,6 +120,89 @@ def test_expired_invite():
     assert not access.redeem(code, GUEST, "g")
 
 
+def test_promo_codes_are_unlimited_but_single_use_per_user():
+    access = Access(sqlite3.connect(":memory:"), CFG)
+    promo = access.create_promo("friends", 25)
+    assert promo == access.get_promo("FRIENDS")
+
+    for uid in range(1000, 1010):
+        assert access.redeem_promo(" friends ", uid).percent == 25
+        assert access.active_promo(uid).code == "FRIENDS"
+    assert access.get_promo("friends").uses == 10
+
+    with pytest.raises(ValueError, match="уже активировали"):
+        access.redeem_promo("FRIENDS", 1000)
+    with pytest.raises(ValueError, match="уже есть активный"):
+        access.create_promo("OTHER", 10)
+        access.redeem_promo("OTHER", 1000)
+
+    assert access.consume_promo(1000, "FRIENDS")
+    assert access.active_promo(1000) is None
+    assert not access.consume_promo(1000, "FRIENDS")
+    with pytest.raises(ValueError, match="уже активировали"):
+        access.redeem_promo("FRIENDS", 1000)
+    assert access.cancel_promo(1001)
+    with pytest.raises(ValueError, match="уже активировали"):
+        access.redeem_promo("FRIENDS", 1001)
+
+    assert access.disable_promo("friends")
+    assert not access.get_promo("friends").active
+    with pytest.raises(ValueError, match="не найден или отключён"):
+        access.redeem_promo("FRIENDS", 2000)
+
+    access.create_promo("OLDCODE", 10)
+    access.redeem_promo("OLDCODE", 2001)
+    access.disable_promo("OLDCODE")
+    assert access.active_promo(2001) is None
+    assert access.pending_promo(2001).active is False
+    assert access.cancel_promo(2001)
+
+
+def test_promo_commands_and_permissions():
+    async def run():
+        _, access, _, session, say, tap = setup()
+        assert await say(STRANGER, "/promo_new HACK 99") == []
+        assert access.get_promo("HACK") is None
+
+        created = await say(ADMIN, "/promo_new sale20 20")
+        assert "SALE20" in created[0][1] and "неограниченный" in created[0][1]
+        assert access.get_promo("sale20").percent == 20
+
+        activated = await say(GUEST, "/promo SaLe20")
+        assert "Промокод активирован" in activated[0][1]
+        assert access.active_promo(GUEST).code == "SALE20"
+        assert "Промокод активен" in (await say(GUEST, "/promo"))[0][1]
+        assert "уже активировали" in (await say(GUEST, "/promo SALE20"))[0][1]
+
+        promo_screen = await tap(GUEST, "menu:promo")
+        assert "SALE20" in promo_screen[0][1]
+        await tap(GUEST, "promo:off")
+        assert access.active_promo(GUEST) is None
+        assert "уже активировали" in (await say(GUEST, "/promo SALE20"))[0][1]
+
+        listed = await say(ADMIN, "/promos")
+        assert "SALE20" in listed[0][1] and "активаций: 1" in listed[0][1]
+        disabled = await say(ADMIN, "/promo_disable sale20")
+        assert "отключён" in disabled[0][1]
+        assert not access.get_promo("SALE20").active
+
+        automatic = await say(ADMIN, "/promo_new 15")
+        assert "SNAP-" in automatic[0][1]
+        assert "от 1 до 99" in (await say(ADMIN, "/promo_new BAD 100"))[0][1]
+
+        await say(ADMIN, "/promo_new OLDCODE 10")
+        await say(GUEST, "/promo OLDCODE")
+        await say(ADMIN, "/promo_disable OLDCODE")
+        disabled_screen = await say(GUEST, "/promo")
+        assert "Промокод отключён" in disabled_screen[0][1]
+        assert "promo:off" in {
+            button.callback_data for row in session.markups[-1].inline_keyboard
+            for button in row}
+        await tap(GUEST, "promo:off")
+        assert access.pending_promo(GUEST) is None
+    asyncio.run(run())
+
+
 def test_payment_grant_does_not_remove_admin_block():
     _, access, *_ = setup()
     assert access.redeem(access.create_invite(), GUEST, "guest")
