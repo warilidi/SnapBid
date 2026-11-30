@@ -8,6 +8,7 @@ import time
 from collections import deque
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
 from statistics import median
 from urllib.parse import quote
 
@@ -56,12 +57,57 @@ class CSFloatStats:
         return min(self.median_7d, self.median_30d)
 
 
+class CSFloatAPIError(RuntimeError):
+    def __init__(self, message: str, status: int | None = None) -> None:
+        super().__init__(message)
+        self.status = status
+
+
 class CSFloatRateLimitError(RuntimeError):
-    pass
+    def __init__(self, message: str = "CSFloat API rate limit exceeded",
+                 retry_after: float | None = None) -> None:
+        super().__init__(message)
+        self.retry_after = retry_after
 
 
 def _text(value) -> str:
     return value.strip() if isinstance(value, str) else ""
+
+
+def _header(headers, name: str):
+    return headers.get(name) or headers.get(name.lower())
+
+
+def _reset_delay(value, now: float) -> float | None:
+    try:
+        seconds = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(seconds):
+        return None
+    if seconds > 10_000_000_000:
+        seconds /= 1000
+    if seconds > 10_000_000:
+        return max(0.0, seconds - now)
+    return max(0.0, seconds)
+
+
+def _retry_after(response) -> float | None:
+    headers = getattr(response, "headers", {})
+    value = _header(headers, "Retry-After")
+    if value is not None:
+        delay = _reset_delay(value, time.time())
+        if delay is not None:
+            return delay
+        try:
+            parsed = parsedate_to_datetime(value)
+        except (TypeError, ValueError):
+            parsed = None
+        if parsed is not None:
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=timezone.utc)
+            return max(0.0, parsed.timestamp() - time.time())
+    return _reset_delay(_header(headers, "X-RateLimit-Reset"), time.time())
 
 
 def _paint_index(value) -> int | None:
@@ -246,24 +292,32 @@ class CSFloatClient:
         self.api_key = api_key
         self.history_remaining: int | None = None
         self.history_reset_at = 0.0
+        self.listing_remaining: int | None = None
+        self.listing_reset_at = 0.0
 
     def _record_rate_limit(self, response) -> None:
         headers = getattr(response, "headers", {})
-        remaining = headers.get("X-RateLimit-Remaining") or headers.get("x-ratelimit-remaining")
-        reset = headers.get("X-RateLimit-Reset") or headers.get("x-ratelimit-reset")
+        remaining = _header(headers, "X-RateLimit-Remaining")
+        reset = _header(headers, "X-RateLimit-Reset")
         try:
             self.history_remaining = int(remaining) if remaining is not None else None
         except (TypeError, ValueError):
             self.history_remaining = None
+        delay = _reset_delay(reset, time.time())
+        if delay is not None:
+            self.history_reset_at = max(self.history_reset_at, time.time() + delay)
+
+    def _record_listing_rate_limit(self, response) -> None:
+        headers = getattr(response, "headers", {})
+        remaining = _header(headers, "X-RateLimit-Remaining")
+        reset = _header(headers, "X-RateLimit-Reset")
         try:
-            seconds = float(reset)
+            self.listing_remaining = int(remaining) if remaining is not None else None
         except (TypeError, ValueError):
-            return
-        if seconds > 10_000_000_000:
-            seconds /= 1000
-        self.history_reset_at = max(
-            self.history_reset_at,
-            seconds if seconds > 10_000_000 else time.time() + max(0, seconds))
+            self.listing_remaining = None
+        delay = _reset_delay(reset, time.time())
+        if delay is not None:
+            self.listing_reset_at = max(self.listing_reset_at, time.time() + delay)
 
     async def listing(self, session: aiohttp.ClientSession,
                       listing_id: str) -> CSFloatListing | None:
@@ -273,8 +327,12 @@ class CSFloatClient:
                 allow_redirects=False) as response:
             if response.status == 404:
                 return None
+            if response.status == 429:
+                raise CSFloatRateLimitError(
+                    "CSFloat listing rate limit exceeded", _retry_after(response))
             if response.status >= 400:
-                raise RuntimeError(f"CSFloat API returned HTTP {response.status}")
+                raise CSFloatAPIError(
+                    f"CSFloat API returned HTTP {response.status}", response.status)
             payload = await response.json()
         if not isinstance(payload, dict):
             raise ValueError("CSFloat API returned an invalid listing response")
@@ -296,16 +354,23 @@ class CSFloatClient:
             self._record_rate_limit(response)
             if response.status == 429:
                 self.history_remaining = 0
+                retry_after = _retry_after(response)
+                if retry_after is not None:
+                    self.history_reset_at = max(
+                        self.history_reset_at, time.time() + retry_after)
                 if not self.history_reset_at:
                     self.history_reset_at = time.time() + 3600
-                raise CSFloatRateLimitError("CSFloat history rate limit exceeded")
+                raise CSFloatRateLimitError(
+                    "CSFloat history rate limit exceeded", retry_after)
             if response.status >= 400:
-                raise RuntimeError(f"CSFloat API returned HTTP {response.status}")
+                raise CSFloatAPIError(
+                    f"CSFloat API returned HTTP {response.status}", response.status)
             payload = await response.json()
         return parse_sales(payload, name, paint_index)
 
     async def listings(self, session: aiohttp.ClientSession, low: float, high: float,
-                       *, max_pages: int = 5, sort_by: str = "most_recent"):
+                       *, max_pages: int = 5, sort_by: str = "most_recent",
+                       min_float: float | None = None, max_float: float | None = None):
         if max_pages < 1:
             raise ValueError("max_pages must be positive")
         params = {
@@ -315,10 +380,18 @@ class CSFloatClient:
             "min_price": str(max(0, math.floor(low * 100))),
             "max_price": str(math.ceil(high * 100)),
         }
+        if min_float is not None:
+            params["min_float"] = str(min_float)
+        if max_float is not None:
+            params["max_float"] = str(max_float)
         cursor = ""
         seen_cursors = set()
         seen_ids = set()
         for _ in range(max_pages):
+            if self.listing_remaining == 0 and self.listing_reset_at > time.time():
+                raise CSFloatRateLimitError(
+                    "CSFloat listings rate limit exceeded",
+                    self.listing_reset_at - time.time())
             if cursor:
                 params["cursor"] = cursor
             async with session.get(
@@ -326,23 +399,45 @@ class CSFloatClient:
                     params=params,
                     headers={"Authorization": self.api_key},
                     allow_redirects=False) as response:
+                self._record_listing_rate_limit(response)
+                if response.status == 429:
+                    self.listing_remaining = 0
+                    retry_after = _retry_after(response)
+                    if retry_after is None:
+                        retry_after = max(0.0, self.listing_reset_at - time.time())
+                    if not retry_after:
+                        retry_after = 3600
+                    self.listing_reset_at = max(
+                        self.listing_reset_at, time.time() + retry_after)
+                    raise CSFloatRateLimitError(
+                        "CSFloat listings rate limit exceeded", retry_after)
                 if response.status >= 400:
-                    raise RuntimeError(f"CSFloat API returned HTTP {response.status}")
-                payload = await response.json()
+                    raise CSFloatAPIError(
+                        f"CSFloat API returned HTTP {response.status}", response.status)
+                try:
+                    payload = await response.json()
+                except (aiohttp.ContentTypeError, ValueError) as error:
+                    raise CSFloatAPIError(
+                        "CSFloat API returned invalid listings JSON") from error
             rows = payload.get("data") if isinstance(payload, dict) else payload
             if isinstance(rows, dict):
                 rows = rows.get("listings") or rows.get("items")
             if not isinstance(rows, list):
-                raise ValueError("CSFloat API returned an invalid listings response")
+                raise CSFloatAPIError("CSFloat API returned an invalid listings response")
             if not rows:
                 break
             for item in rows:
                 if not isinstance(item, dict):
-                    raise ValueError("CSFloat API returned an invalid listing")
+                    log.warning("Skipping invalid CSFloat listing row")
+                    continue
                 if (item.get("state", "listed") != "listed"
                         or item.get("type", "buy_now") != "buy_now"):
                     continue
-                listing = parse_listing(item)
+                try:
+                    listing = parse_listing(item)
+                except ValueError as error:
+                    log.warning("Skipping invalid CSFloat listing: %s", error)
+                    continue
                 if listing.listing_id in seen_ids:
                     continue
                 seen_ids.add(listing.listing_id)

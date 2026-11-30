@@ -14,7 +14,10 @@ from billing import Billing, CryptoPay
 from config import Config
 import csgomarket
 from dmarket import DMarketClient, DMarketListing
-from csfloat import CSFloatClient, CSFloatListing, CSFloatPriceBook, CSFloatStats
+from csfloat import (
+    CSFloatAPIError, CSFloatClient, CSFloatListing, CSFloatPriceBook,
+    CSFloatRateLimitError, CSFloatStats,
+)
 from bitskins import BitSkinsClient, BitSkinsListing
 from handlers import build_router
 from journal import Journal
@@ -32,8 +35,14 @@ MARKET_ALERT_INTERVAL = 600
 REFRESH = 10 * 60  # лимит API: 8 запросов за 5 минут, нам хватает одного за 10
 CSGOMARKET_SCAN_INTERVAL = 15 * 60
 CSFLOAT_SCAN_INTERVAL = 60
-CSFLOAT_SCAN_PAGES = 5
-CSFLOAT_SEARCH_SORTS = ("most_recent", "best_deal")
+CSFLOAT_SCAN_PAGES = 8
+CSFLOAT_SEARCH_SORTS = (
+    "most_recent", "best_deal", "highest_discount", "lowest_price", "expires_soon")
+
+
+def csfloat_search_sorts(scan_number: int) -> tuple[str, str]:
+    secondary = CSFLOAT_SEARCH_SORTS[1:]
+    return "most_recent", secondary[scan_number % len(secondary)]
 
 
 async def refresh_prices(book: PriceBook, journal: Journal | None, cfg: Config) -> None:
@@ -388,6 +397,7 @@ async def monitor_csfloat(
             await asyncio.sleep(3600)
     client = CSFloatClient(access.cfg.csfloat_api_key)
     timeout = aiohttp.ClientTimeout(total=30)
+    scan_number = 0
     async with aiohttp.ClientSession(timeout=timeout) as session:
         while True:
             active = has_market_users(access, "csfloat")
@@ -399,14 +409,40 @@ async def monitor_csfloat(
                 ]
                 low = min(settings.min_price for settings in market_settings)
                 high = max(settings.max_price for settings in market_settings)
+                if all(settings.min_float is not None
+                       and settings.max_float is not None
+                       for settings in market_settings):
+                    min_float = min(settings.min_float for settings in market_settings)
+                    max_float = max(settings.max_float for settings in market_settings)
+                else:
+                    min_float = max_float = None
                 initialized = journal.market_baseline_completed("csfloat")
                 delay = CSFLOAT_SCAN_INTERVAL
                 try:
-                    for sort_by in CSFLOAT_SEARCH_SORTS:
+                    seen_listings = set()
+                    sorts = csfloat_search_sorts(scan_number)
+                    scan_number += 1
+                    for sort_by in sorts:
                         async for listing in client.listings(
                                 session, low, high, max_pages=CSFLOAT_SCAN_PAGES,
-                                sort_by=sort_by):
+                                sort_by=sort_by, min_float=min_float,
+                                max_float=max_float):
+                            if listing.listing_id in seen_listings:
+                                continue
+                            seen_listings.add(listing.listing_id)
                             if initialized:
+                                if not any(
+                                    settings.min_price <= listing.price <= settings.max_price
+                                    and (settings.min_float is None
+                                         or listing.wear is not None
+                                         and listing.wear >= settings.min_float)
+                                    and (settings.max_float is None
+                                         or listing.wear is not None
+                                         and listing.wear <= settings.max_float)
+                                    for settings in market_settings
+                                ):
+                                    stats.add("CSFloat: вне фильтров пользователей")
+                                    continue
                                 history = await book.get(
                                     client, session, listing.name, listing.paint_index)
                                 handle_csfloat_listing(
@@ -418,8 +454,17 @@ async def monitor_csfloat(
                         journal.complete_market_baseline("csfloat")
                 except asyncio.CancelledError:
                     raise
-                except Exception:
+                except CSFloatRateLimitError as error:
+                    stats.add("CSFloat: лимит API")
+                    log.warning("CSFloat scan rate limited: %s", error)
+                    delay = max(300, error.retry_after or 0)
+                except (CSFloatAPIError, aiohttp.ClientError,
+                        asyncio.TimeoutError) as error:
                     stats.add("CSFloat: ошибка API")
+                    log.warning("CSFloat scan failed: %s", error)
+                    delay = 300
+                except Exception:
+                    stats.add("CSFloat: внутренняя ошибка")
                     log.exception("CSFloat scan failed")
                     delay = 300
             else:
