@@ -42,7 +42,10 @@ async def edit(query: CallbackQuery, text: str,
             reply_markup=keyboard, parse_mode="HTML", link_preview_options=PREVIEW_OFF)
     except TelegramBadRequest as exc:
         if "message is not modified" not in str(exc).lower():
-            raise
+            log.warning("Не удалось обновить сообщение, отправляю новый экран: %s", exc)
+            await query.bot.send_message(
+                chat_id=message.chat.id, text=text, reply_markup=keyboard,
+                parse_mode="HTML", link_preview_options=PREVIEW_OFF)
 
 
 def numbers(args: str | None, count: int) -> list[float] | None:
@@ -176,11 +179,11 @@ def build_router(access: Access, billing: Billing | None = None,
             rows.append(row)
             size += len(row) + 5
         if rows:
-            body = "<br/>".join(rows)
+            body = "\n".join(rows)
         else:
             body = "<i>Активных участников пока нет.</i>"
         if len(rows) < len(users):
-            body += (f"<br/><br/><i>Показано {len(rows)} из {len(users)}. "
+            body += (f"\n\n<i>Показано {len(rows)} из {len(users)}. "
                      "Список сокращён из-за лимита Telegram.</i>")
         return screen("Участники", body, f"Всего: {len(users)}")
 
@@ -188,8 +191,8 @@ def build_router(access: Access, billing: Billing | None = None,
         promos = access.list_promos()
         if not promos:
             body = (
-                "<i>Промокодов пока нет.</i><br/><br/>"
-                "Создание: <code>/promo_new SALE20 20</code><br/>"
+                "<i>Промокодов пока нет.</i>\n\n"
+                "Создание: <code>/promo_new SALE20 20</code>\n"
                 "Автокод: <code>/promo_new 20</code>")
             return screen("Промокоды", body, "Неограниченные реферальные коды")
         rows = []
@@ -203,11 +206,11 @@ def build_router(access: Access, billing: Billing | None = None,
                 break
             rows.append(row)
             size += len(row) + 5
-        body = "<br/>".join(rows)
+        body = "\n".join(rows)
         if len(rows) < len(promos):
-            body += "<br/><br/><i>Список сокращён из-за лимита Telegram.</i>"
+            body += "\n\n<i>Список сокращён из-за лимита Telegram.</i>"
         body += (
-            "<br/><br/><i>Лимит активаций не задан. Один пользователь может "
+            "\n\n<i>Лимит активаций не задан. Один пользователь может "
             "использовать каждый код только один раз.</i>")
         return screen("Промокоды", body, f"Всего: {len(promos)}")
 
@@ -216,20 +219,20 @@ def build_router(access: Access, billing: Billing | None = None,
         if not promo:
             return screen(
                 "Промокод",
-                "Отправьте <code>/promo КОД</code>, чтобы применить скидку.<br/><br/>"
+                "Отправьте <code>/promo КОД</code>, чтобы применить скидку.\n\n"
                 "<i>Один код можно активировать один раз на аккаунт. "
                 "Скидка применится к следующему счёту.</i>",
                 "Промокод на скидку")
         if not promo.active:
             return screen(
                 "Промокод отключён",
-                f"{field('Код', promo.code)}<br/><br/>"
+                f"{field('Код', promo.code)}\n\n"
                 "<i>Администратор отключил этот код. Нажмите «Отключить промокод», "
                 "чтобы активировать другой.</i>",
                 "Скидка больше не действует")
         return screen(
             "Промокод активен",
-            f"{field('Код', promo.code)}<br/>{field('Скидка', f'−{promo.percent}%')}<br/><br/>"
+            f"{field('Код', promo.code)}\n{field('Скидка', f'−{promo.percent}%')}\n\n"
             "<i>Скидка применится при оплате Stars или Crypto Bot. "
             "После оплаты промокод будет использован.</i>",
             "Готово к оплате")
@@ -237,8 +240,8 @@ def build_router(access: Access, billing: Billing | None = None,
     def promo_created_text(promo: Promo) -> str:
         return screen(
             "Промокод создан",
-            f"{field('Код', promo.code)}<br/>{field('Скидка', f'−{promo.percent}%')}<br/>"
-            f"{field('Лимит активаций', 'неограниченный')}<br/><br/>"
+            f"{field('Код', promo.code)}\n{field('Скидка', f'−{promo.percent}%')}\n"
+            f"{field('Лимит активаций', 'неограниченный')}\n\n"
             "<i>Пользователи активируют его командой /promo КОД. "
             "На один аккаунт — одно использование.</i>",
             "Реферальный промокод готов")
@@ -388,7 +391,7 @@ def build_router(access: Access, billing: Billing | None = None,
                 promo_menu(access.pending_promo(uid) is not None))
         await reply(m, screen(
             "Промокод активирован",
-            f"{field('Код', active.code)}<br/>{field('Скидка', f'−{active.percent}%')}<br/><br/>"
+            f"{field('Код', active.code)}\n{field('Скидка', f'−{active.percent}%')}\n\n"
             "<i>Откройте /buy, чтобы оплатить со скидкой.</i>",
             "Скидка готова к использованию"), promo_menu(True))
 
@@ -591,7 +594,7 @@ def build_router(access: Access, billing: Billing | None = None,
         }
         title, command, note = details[q.data]
         await q.answer()
-        body = (f"{field('Формат команды', command)}<br/><br/><i>{note}</i>")
+        body = (f"{field('Формат команды', command)}\n\n<i>{note}</i>")
         await edit(q, screen(title, body, "Инструменты администратора"), admin_menu(bool(stars)))
 
     @router.callback_query(F.data == "admin:promos")
@@ -611,8 +614,8 @@ def build_router(access: Access, billing: Billing | None = None,
             return await q.answer("Недостаточно прав.", show_alert=True)
         await q.answer()
         body = (
-            "Свой код: <code>/promo_new SALE20 20</code><br/>"
-            "Автоматический код: <code>/promo_new 20</code><br/><br/>"
+            "Свой код: <code>/promo_new SALE20 20</code>\n"
+            "Автоматический код: <code>/promo_new 20</code>\n\n"
             "<i>СКИДКА — процент от 1 до 99. Лимит активаций не задаётся: "
             "код можно распространять без ограничений.</i>")
         await edit(q, screen("Создание промокода", body, "Реферальная скидка"),
@@ -644,7 +647,7 @@ def build_router(access: Access, billing: Billing | None = None,
         arg = (command.args or "").strip()
         if not (arg.isascii() and arg.isdecimal() and 0 < int(arg) < 2**53):
             return await reply(m, screen(
-                "Выдача доступа", "Неверный ID.<br/><br/>Пример: <code>/sub 123456789</code>"))
+                "Выдача доступа", "Неверный ID.\n\nПример: <code>/sub 123456789</code>"))
         uid = int(arg)
         expires = access.subscribe(uid, access.cfg.sub_days)
         if expires == float("inf"):
@@ -690,8 +693,8 @@ def build_router(access: Access, billing: Billing | None = None,
         else:
             return await reply(m, screen(
                 "Создание промокода",
-                "Свой код: <code>/promo_new SALE20 20</code><br/>"
-                "Автокод: <code>/promo_new 20</code><br/><br/>"
+                "Свой код: <code>/promo_new SALE20 20</code>\n"
+                "Автокод: <code>/promo_new 20</code>\n\n"
                 "<i>Второе число — скидка от 1 до 99%.</i>"), admin_menu(bool(stars)))
         try:
             promo = access.create_promo(code, int(raw_percent))
@@ -728,7 +731,7 @@ def build_router(access: Access, billing: Billing | None = None,
         v = numbers(command.args, 1)
         if not v or not 1 <= v[0] <= 500:
             return await reply(m, screen(
-                "Настройка ROI", "Пример: <code>/roi 12</code><br/>Допустимо: от 1 до 500."))
+                "Настройка ROI", "Пример: <code>/roi 12</code>\nДопустимо: от 1 до 500."))
         access.set_roi(m.from_user.id, v[0] / 100)
         user = access.get(m.from_user.id)
         await reply(m, screen(
