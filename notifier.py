@@ -14,8 +14,10 @@ from aiogram.exceptions import TelegramRetryAfter
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOptions
 
 from access import Access
-from csfloat import CSFloatClient
+from csfloat import CSFloatAPIError, CSFloatClient
+from journal import Journal
 from pricing import Signal
+from stats import Stats
 from ui import escape, screen
 
 log = logging.getLogger("notifier")
@@ -25,6 +27,9 @@ LISTING_HOSTS = {
     "csfloat": "csfloat.com",
 }
 MAX_LISTING_PAGE_BYTES = 4 * 1024 * 1024
+CONFIRMATION_CACHE_TTL = 2.0
+NEGATIVE_CONFIRMATION_CACHE_TTL = 0.5
+CONFIRMATION_CACHE_SIZE = 256
 PREVIEW_OFF = LinkPreviewOptions(is_disabled=True)
 PROVIDER_NAMES = {
     "csgomarket": "CSGOMarket", "bitskins": "BitSkins",
@@ -156,7 +161,15 @@ class ListingPage(HTMLParser):
             self.matched = True
 
 
-async def confirms_listing(signal: MarketplaceSignal, api_key: str = "") -> bool:
+def _same_price(left: float, right: float) -> bool:
+    return round(left * 100) == round(right * 100)
+
+
+async def confirms_listing(
+    signal: MarketplaceSignal, api_key: str = "", *,
+    session: aiohttp.ClientSession | None = None,
+    client: CSFloatClient | None = None,
+) -> bool:
     provider = signal.provider.lower()
     if not signal.url:
         return False
@@ -164,11 +177,22 @@ async def confirms_listing(signal: MarketplaceSignal, api_key: str = "") -> bool
     if (url.scheme != "https" or url.netloc != LISTING_HOSTS.get(provider)
             or parse_qs(url.query).get("id") != [signal.listing_id]):
         return False
-    timeout = aiohttp.ClientTimeout(total=6)
-    async with aiohttp.ClientSession(timeout=timeout) as session:
+    owns_session = session is None
+    if session is None:
+        session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=6))
+    try:
         if provider == "csfloat" and api_key:
-            listing = await CSFloatClient(api_key).listing(session, signal.listing_id)
-            return listing is not None and listing.name == signal.name
+            listing = await (client or CSFloatClient(api_key)).listing(
+                session, signal.listing_id)
+            return bool(
+                listing is not None
+                and listing.listing_id == signal.listing_id
+                and listing.name == signal.name
+                and _same_price(listing.price, signal.price)
+                and (signal.wear is None or listing.wear is None
+                     or listing.wear == signal.wear)
+                and (signal.paint_index is None
+                     or listing.paint_index == signal.paint_index))
         async with session.get(signal.url, allow_redirects=False) as response:
             if response.status != 200:
                 return False
@@ -177,21 +201,77 @@ async def confirms_listing(signal: MarketplaceSignal, api_key: str = "") -> bool
                 payload.extend(chunk)
                 if len(payload) > MAX_LISTING_PAGE_BYTES:
                     return False
-    page = ListingPage(signal)
-    page.feed(payload.decode("utf-8", errors="replace"))
-    page.close()
-    return page.matched
+        page = ListingPage(signal)
+        page.feed(payload.decode("utf-8", errors="replace"))
+        page.close()
+        return page.matched
+    finally:
+        if owns_session:
+            await session.close()
 
 
 class Notifier:
     """У каждого участника своя очередь: медленный получатель не тормозит других."""
 
-    def __init__(self, bot: Bot, access: Access, pause: float = 1.1) -> None:
+    def __init__(
+        self, bot: Bot, access: Access, pause: float = 1.1, *,
+        journal: Journal | None = None, stats: Stats | None = None,
+    ) -> None:
         self.bot, self.access, self.pause = bot, access, pause
+        self.journal, self.stats = journal, stats
         self.queues: dict[int, asyncio.Queue[tuple[float, Notification]]] = {}
         self.workers: dict[int, asyncio.Task] = {}
+        self._session: aiohttp.ClientSession | None = None
+        self._csfloat_client: CSFloatClient | None = None
+        self._confirmation_tasks: dict[tuple, asyncio.Task[bool]] = {}
+        self._confirmation_cache: dict[tuple, tuple[float, bool]] = {}
 
-    def push(self, user_id: int, signal: Notification) -> None:
+    def _count(self, result: str) -> None:
+        if self.stats:
+            self.stats.count(result)
+
+    def _confirmation_key(self, signal: MarketplaceSignal) -> tuple:
+        return (signal.provider.lower(), signal.listing_id,
+                round(signal.price * 100), signal.name)
+
+    async def _confirm_uncached(
+        self, signal: MarketplaceSignal, api_key: str,
+    ) -> bool:
+        if self._session is None or self._session.closed:
+            self._session = aiohttp.ClientSession(
+                timeout=aiohttp.ClientTimeout(total=6))
+        if (signal.provider.lower() == "csfloat" and api_key
+                and (self._csfloat_client is None
+                     or self._csfloat_client.api_key != api_key)):
+            self._csfloat_client = CSFloatClient(api_key)
+        result = await confirms_listing(
+            signal, api_key, session=self._session, client=self._csfloat_client)
+        ttl = (CONFIRMATION_CACHE_TTL if result
+               else NEGATIVE_CONFIRMATION_CACHE_TTL)
+        self._confirmation_cache[self._confirmation_key(signal)] = (
+            asyncio.get_running_loop().time() + ttl, result)
+        return result
+
+    async def _confirm(self, signal: MarketplaceSignal, api_key: str) -> bool:
+        key = self._confirmation_key(signal)
+        now = asyncio.get_running_loop().time()
+        cached = self._confirmation_cache.get(key)
+        if cached is not None:
+            if cached[0] > now:
+                return cached[1]
+            self._confirmation_cache.pop(key, None)
+        while len(self._confirmation_cache) >= CONFIRMATION_CACHE_SIZE:
+            self._confirmation_cache.pop(next(iter(self._confirmation_cache)))
+        task = self._confirmation_tasks.get(key)
+        if task is None:
+            task = asyncio.create_task(self._confirm_uncached(signal, api_key))
+            self._confirmation_tasks[key] = task
+            task.add_done_callback(
+                lambda finished: self._confirmation_tasks.pop(key, None)
+                if self._confirmation_tasks.get(key) is finished else None)
+        return await task
+
+    def push(self, user_id: int, signal: Notification) -> bool:
         queue = self.queues.setdefault(user_id, asyncio.Queue(maxsize=20))
         if queue.full():
             # Keep Skinport profit alerts from being displaced by the larger raw feeds.
@@ -203,15 +283,21 @@ class Notifier:
                             if isinstance(item, MarketplaceSignal)), None)
             if discard is None and isinstance(signal, Signal):
                 discard = 0
+            evicted = None
             if discard is not None:
-                pending.pop(discard)
+                evicted = pending.pop(discard)[1]
             for item in pending:
                 queue.put_nowait(item)
             if discard is None:
-                return
+                self._count("Telegram: очередь переполнена")
+                return False
+            if evicted is not None:
+                self._settle(user_id, evicted, False)
         queue.put_nowait((asyncio.get_running_loop().time(), signal))
-        if user_id not in self.workers:
+        worker = self.workers.get(user_id)
+        if worker is None or worker.done():
             self.workers[user_id] = asyncio.create_task(self._run(user_id, queue))
+        return True
 
     async def send(self, user_id: int, s: Notification) -> None:
         if isinstance(s, Signal):
@@ -231,39 +317,75 @@ class Notifier:
         settings = self.access.market_settings(user_id, provider)
         return bool(user and not user.paused and settings and settings.enabled)
 
-    async def _send_current(self, user_id: int, signal: Notification, created: float) -> None:
-        loop = asyncio.get_running_loop()
-        if not self._deliverable(user_id, signal) or loop.time() - created > 60:
+    def _settle(self, user_id: int, signal: Notification, delivered: bool) -> None:
+        if not self.journal:
             return
+        try:
+            if isinstance(signal, Signal):
+                self.journal.settle_deliveries([(user_id, signal)], delivered)
+            else:
+                self.journal.settle_market_deliveries(
+                    signal.provider.lower(), signal.listing_id, signal.price,
+                    [user_id], delivered)
+        except Exception:
+            log.exception("Не удалось обновить статус доставки %s", user_id)
+
+    async def _send_current(
+        self, user_id: int, signal: Notification, created: float,
+    ) -> bool:
+        loop = asyncio.get_running_loop()
+        if not self._deliverable(user_id, signal):
+            return False
+        if loop.time() - created > 60:
+            self._count("Telegram: сигнал устарел")
+            return False
         if isinstance(signal, MarketplaceSignal) and signal.provider.lower() in LISTING_HOSTS:
             api_key = (self.access.cfg.csfloat_api_key
                        if signal.provider.lower() == "csfloat" else "")
-            confirmed = (await confirms_listing(signal, api_key) if api_key
-                         else await confirms_listing(signal))
+            try:
+                confirmed = await self._confirm(signal, api_key)
+            except (aiohttp.ClientError, asyncio.TimeoutError, CSFloatAPIError):
+                if loop.time() - created > 30:
+                    raise
+                await asyncio.sleep(0.25)
+                confirmed = await self._confirm(signal, api_key)
             if not confirmed:
+                self._count("Telegram: лот не подтверждён")
                 log.info("%s: лот не подтверждён %s", signal.provider, signal.listing_id)
-                return
-            if not self._deliverable(user_id, signal) or loop.time() - created > 60:
-                return
+                return False
+            if not self._deliverable(user_id, signal):
+                return False
+            if loop.time() - created > 60:
+                self._count("Telegram: сигнал устарел")
+                return False
         await self.send(user_id, signal)
+        self._count("Telegram: сигнал отправлен")
+        return True
 
     async def _run(self, user_id: int, queue: asyncio.Queue) -> None:
         while True:
             created, signal = await queue.get()
+            delivered = False
             try:
                 try:
-                    try:
-                        await self._send_current(user_id, signal, created)
-                    except TelegramRetryAfter as e:
-                        await asyncio.sleep(e.retry_after)
-                        await self._send_current(user_id, signal, created)
-                except Exception as e:
-                    log.warning("Не удалось отправить сигнал %s: %s", user_id, e)
-                await asyncio.sleep(self.pause)
+                    delivered = await self._send_current(user_id, signal, created)
+                except TelegramRetryAfter as e:
+                    self._count("Telegram: повтор после лимита")
+                    await asyncio.sleep(e.retry_after)
+                    delivered = await self._send_current(user_id, signal, created)
+            except Exception as e:
+                self._count("Telegram: ошибка отправки")
+                log.warning("Не удалось отправить сигнал %s: %s", user_id, e)
             finally:
+                self._settle(user_id, signal, delivered)
                 queue.task_done()
+                await asyncio.sleep(self.pause)
 
     async def close(self) -> None:
         for task in self.workers.values():
             task.cancel()
         await asyncio.gather(*self.workers.values(), return_exceptions=True)
+        if self._session is not None:
+            await self._session.close()
+        self._confirmation_cache.clear()
+        self._confirmation_tasks.clear()

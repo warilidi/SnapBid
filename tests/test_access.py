@@ -255,7 +255,7 @@ def test_personal_filters_delivery_and_dedup():
         journal, access, bot, session, _, _ = setup()
         assert access.redeem(access.create_invite(), GUEST, "g")
         access.set_roi(GUEST, 0.30)
-        notifier = Notifier(bot, access, pause=0)
+        notifier = Notifier(bot, access, pause=0, journal=journal)
         stats = Stats()
         prices = book()
         event = {"eventType": "listed", "sales": [sale(), sale()]}  # ROI 15%
