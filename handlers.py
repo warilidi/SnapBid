@@ -10,10 +10,11 @@ from aiogram.types import (
     Message,
 )
 
-from access import Access, User, marketplace_currency
+from access import Access, Promo, User, marketplace_currency
 from billing import Billing, date, pay_keyboard
 from keyboards import (
-    admin_menu, back_to_menu, main_menu, marketplaces_menu, settings_menu, status_menu,
+    admin_menu, back_to_menu, main_menu, marketplaces_menu, promo_menu, promos_menu,
+    settings_menu, status_menu,
 )
 from stars import Stars
 from stats import Stats
@@ -80,13 +81,18 @@ def build_router(access: Access, billing: Billing | None = None,
             "<code>/pause</code> / <code>/resume</code> — сигналы")
         if stars or billing or access.cfg.sales_contact:
             body += "\n<code>/buy</code> — продлить доступ"
+            body += "\n<code>/promo КОД</code> — применить промокод"
+            body += "\n<code>/promo_off</code> — отключить активный промокод"
         if access.is_admin(user_id):
             body += (
                 "\n\n<b>Администрирование</b>\n"
                 "<code>/invite</code> — одноразовое приглашение\n"
                 "<code>/sub ID</code> — выдать доступ\n"
                 "<code>/users</code> — участники\n"
-                "<code>/revoke ID</code> — отозвать доступ")
+                "<code>/revoke ID</code> — отозвать доступ\n"
+                "<code>/promo_new КОД СКИДКА</code> — создать промокод\n"
+                "<code>/promos</code> — список промокодов\n"
+                "<code>/promo_disable КОД</code> — отключить промокод")
             if stars:
                 body += "\n<code>/refund КОД</code> — вернуть Stars"
         return screen("Справка", body, "Всё управление — в одном меню")
@@ -178,6 +184,65 @@ def build_router(access: Access, billing: Billing | None = None,
                      "Список сокращён из-за лимита Telegram.</i>")
         return screen("Участники", body, f"Всего: {len(users)}")
 
+    def promos_text() -> str:
+        promos = access.list_promos()
+        if not promos:
+            body = (
+                "<i>Промокодов пока нет.</i><br/><br/>"
+                "Создание: <code>/promo_new SALE20 20</code><br/>"
+                "Автокод: <code>/promo_new 20</code>")
+            return screen("Промокоды", body, "Неограниченные реферальные коды")
+        rows = []
+        size = 0
+        for promo in promos:
+            state = "активен" if promo.active else "отключён"
+            row = (
+                f"<code>{escape(promo.code)}</code> · −{promo.percent}% · "
+                f"{state} · активаций: {promo.uses}")
+            if size + len(row) > 3200:
+                break
+            rows.append(row)
+            size += len(row) + 5
+        body = "<br/>".join(rows)
+        if len(rows) < len(promos):
+            body += "<br/><br/><i>Список сокращён из-за лимита Telegram.</i>"
+        body += (
+            "<br/><br/><i>Лимит активаций не задан. Один пользователь может "
+            "использовать каждый код только один раз.</i>")
+        return screen("Промокоды", body, f"Всего: {len(promos)}")
+
+    def promo_text(user_id: int) -> str:
+        promo = access.pending_promo(user_id)
+        if not promo:
+            return screen(
+                "Промокод",
+                "Отправьте <code>/promo КОД</code>, чтобы применить скидку.<br/><br/>"
+                "<i>Один код можно активировать один раз на аккаунт. "
+                "Скидка применится к следующему счёту.</i>",
+                "Промокод на скидку")
+        if not promo.active:
+            return screen(
+                "Промокод отключён",
+                f"{field('Код', promo.code)}<br/><br/>"
+                "<i>Администратор отключил этот код. Нажмите «Отключить промокод», "
+                "чтобы активировать другой.</i>",
+                "Скидка больше не действует")
+        return screen(
+            "Промокод активен",
+            f"{field('Код', promo.code)}<br/>{field('Скидка', f'−{promo.percent}%')}<br/><br/>"
+            "<i>Скидка применится при оплате Stars или Crypto Bot. "
+            "После оплаты промокод будет использован.</i>",
+            "Готово к оплате")
+
+    def promo_created_text(promo: Promo) -> str:
+        return screen(
+            "Промокод создан",
+            f"{field('Код', promo.code)}<br/>{field('Скидка', f'−{promo.percent}%')}<br/>"
+            f"{field('Лимит активаций', 'неограниченный')}<br/><br/>"
+            "<i>Пользователи активируют его командой /promo КОД. "
+            "На один аккаунт — одно использование.</i>",
+            "Реферальный промокод готов")
+
     async def invite_text(me, code: str) -> str:
         hours = access.cfg.invite_ttl // 3600
         body = (
@@ -201,15 +266,23 @@ def build_router(access: Access, billing: Billing | None = None,
         if stars:
             return stars.offer(user_id, billing is not None)
         if billing:
+            quote = billing.quote(user_id)
             extra = (f"\n{field('Менеджер', access.cfg.sales_contact)}"
                      if access.cfg.sales_contact else "")
             body = (
                 f"{field('Срок доступа', f'{access.cfg.sub_days} дней')}\n"
-                f"{field('Стоимость', f'{access.cfg.sub_price} {access.cfg.sub_asset}')}"
-                f"{extra}\n\n<i>Оплата через Crypto Bot. Доступ откроется автоматически.</i>")
+                f"{field('Стоимость', f'{quote.amount} {access.cfg.sub_asset}')}"
+                f"{extra}")
+            if quote.promo:
+                body += (
+                    f"\n{field('Промокод', quote.promo.code)}\n"
+                    f"{field('Скидка', f'−{quote.promo.percent}%')}\n"
+                    f"{field('Базовая стоимость', f'{quote.base_amount} {access.cfg.sub_asset}')}")
+            body += "\n\n<i>Оплата через Crypto Bot. Доступ откроется автоматически.</i>"
             return screen("Подписка SnapBid", body, "Больше сигналов — больше возможностей"), InlineKeyboardMarkup(
                 inline_keyboard=[
                     [InlineKeyboardButton(text="Перейти к оплате", callback_data="buy")],
+                    [InlineKeyboardButton(text="Промокод", callback_data="menu:promo")],
                     [InlineKeyboardButton(text="В главное меню", callback_data="menu:home")],
                 ])
         if access.cfg.sales_contact:
@@ -230,10 +303,15 @@ def build_router(access: Access, billing: Billing | None = None,
             log.warning("Счёт не создан: %s", e)
             text = screen("Ошибка оплаты", "Не удалось создать счёт. Попробуйте позже.")
             return await (edit(query, text) if query else reply(chat, text))
+        quote = billing.quote(user.id)
         body = (
             f"{field('Срок доступа', f'{billing.cfg.sub_days} дней')}\n"
-            f"{field('Стоимость', f'{billing.cfg.sub_price} {billing.cfg.sub_asset}')}\n\n"
-            "<i>Счёт действует 1 час. Доступ откроется автоматически после оплаты.</i>")
+            f"{field('Стоимость', f'{quote.amount} {billing.cfg.sub_asset}')}")
+        if quote.promo:
+            body += (
+                f"\n{field('Промокод', quote.promo.code)}\n"
+                f"{field('Скидка', f'−{quote.promo.percent}%')}")
+        body += "\n\n<i>Счёт действует 1 час. Доступ откроется автоматически после оплаты.</i>"
         text = screen("Счёт создан", body, "Остался только один шаг")
         keyboard = pay_keyboard(url)
         if query:
@@ -292,6 +370,37 @@ def build_router(access: Access, billing: Billing | None = None,
                 parse_mode="HTML", link_preview_options=PREVIEW_OFF)
             await reply(m, screen("Сообщение отправлено", "Администратор получил ваш вопрос."))
 
+    @router.message(Command("promo"))
+    async def promo(m: Message, command: CommandObject):
+        uid = m.from_user.id
+        if access.is_banned(uid):
+            return await reply(m, screen("Доступ заблокирован", "Обратитесь к администратору."))
+        code = (command.args or "").strip()
+        if not code:
+            return await reply(m, promo_text(uid),
+                               promo_menu(access.pending_promo(uid) is not None))
+        try:
+            active = access.redeem_promo(code, uid)
+        except (ValueError, PermissionError) as exc:
+            return await reply(m, screen(
+                "Промокод не активирован", escape(str(exc)),
+                "Проверьте код и попробуйте ещё раз"),
+                promo_menu(access.pending_promo(uid) is not None))
+        await reply(m, screen(
+            "Промокод активирован",
+            f"{field('Код', active.code)}<br/>{field('Скидка', f'−{active.percent}%')}<br/><br/>"
+            "<i>Откройте /buy, чтобы оплатить со скидкой.</i>",
+            "Скидка готова к использованию"), promo_menu(True))
+
+    @router.message(Command("promo_off"))
+    async def promo_off(m: Message):
+        uid = m.from_user.id
+        if access.is_banned(uid):
+            return await reply(m, screen("Доступ заблокирован", "Обратитесь к администратору."))
+        changed = access.cancel_promo(uid)
+        text = ("Промокод отключён." if changed else "Активного промокода нет.")
+        await reply(m, screen("Промокод", text), promo_menu(False))
+
     @router.message(CommandStart())
     async def start(m: Message, command: CommandObject):
         uid = m.from_user.id
@@ -337,6 +446,28 @@ def build_router(access: Access, billing: Billing | None = None,
         await q.answer()
         text, keyboard = purchase_text(uid)
         await edit(q, text, keyboard)
+
+    @router.callback_query(F.data == "menu:promo")
+    async def menu_promo(q: CallbackQuery):
+        if not isinstance(q.message, Message) or q.message.chat.type != "private":
+            return await q.answer("Сообщение устарело. Нажмите /start.", show_alert=True)
+        if access.is_banned(q.from_user.id):
+            return await q.answer("Доступ заблокирован. Обратитесь к администратору.",
+                                  show_alert=True)
+        await q.answer()
+        await edit(q, promo_text(q.from_user.id),
+                   promo_menu(access.pending_promo(q.from_user.id) is not None))
+
+    @router.callback_query(F.data == "promo:off")
+    async def promo_off_button(q: CallbackQuery):
+        if not isinstance(q.message, Message) or q.message.chat.type != "private":
+            return await q.answer("Сообщение устарело. Нажмите /start.", show_alert=True)
+        if access.is_banned(q.from_user.id):
+            return await q.answer("Доступ заблокирован. Обратитесь к администратору.",
+                                  show_alert=True)
+        changed = access.cancel_promo(q.from_user.id)
+        await q.answer("Промокод отключён." if changed else "Активного промокода нет.")
+        await edit(q, promo_text(q.from_user.id), promo_menu(False))
 
     @router.callback_query(F.data == "menu:status")
     async def menu_status(q: CallbackQuery):
@@ -463,6 +594,41 @@ def build_router(access: Access, billing: Billing | None = None,
         body = (f"{field('Формат команды', command)}<br/><br/><i>{note}</i>")
         await edit(q, screen(title, body, "Инструменты администратора"), admin_menu(bool(stars)))
 
+    @router.callback_query(F.data == "admin:promos")
+    async def menu_promos(q: CallbackQuery):
+        if not isinstance(q.message, Message) or q.message.chat.type != "private":
+            return await q.answer("Сообщение устарело. Нажмите /start.", show_alert=True)
+        if not access.is_admin(q.from_user.id):
+            return await q.answer("Недостаточно прав.", show_alert=True)
+        await q.answer()
+        await edit(q, promos_text(), promos_menu(access.list_promos()))
+
+    @router.callback_query(F.data == "admin:promo:new")
+    async def menu_promo_new(q: CallbackQuery):
+        if not isinstance(q.message, Message) or q.message.chat.type != "private":
+            return await q.answer("Сообщение устарело. Нажмите /start.", show_alert=True)
+        if not access.is_admin(q.from_user.id):
+            return await q.answer("Недостаточно прав.", show_alert=True)
+        await q.answer()
+        body = (
+            "Свой код: <code>/promo_new SALE20 20</code><br/>"
+            "Автоматический код: <code>/promo_new 20</code><br/><br/>"
+            "<i>СКИДКА — процент от 1 до 99. Лимит активаций не задаётся: "
+            "код можно распространять без ограничений.</i>")
+        await edit(q, screen("Создание промокода", body, "Реферальная скидка"),
+                   promos_menu(access.list_promos()))
+
+    @router.callback_query(F.data.startswith("admin:promo:disable:"))
+    async def menu_promo_disable(q: CallbackQuery):
+        if not isinstance(q.message, Message) or q.message.chat.type != "private":
+            return await q.answer("Сообщение устарело. Нажмите /start.", show_alert=True)
+        if not access.is_admin(q.from_user.id):
+            return await q.answer("Недостаточно прав.", show_alert=True)
+        code = q.data.removeprefix("admin:promo:disable:")
+        changed = access.disable_promo(code)
+        await q.answer("Промокод отключён." if changed else "Промокод уже отключён.")
+        await edit(q, promos_text(), promos_menu(access.list_promos()))
+
     @router.callback_query()
     async def stale_callback(q: CallbackQuery):
         await q.answer("Кнопка устарела. Нажмите /start.", show_alert=True)
@@ -513,6 +679,38 @@ def build_router(access: Access, billing: Billing | None = None,
             text = screen(
                 "Пользователь не найден", "Не найдено. Пример: <code>/revoke 123456789</code>")
         await reply(m, text, admin_menu(bool(stars)))
+
+    @router.message(Command("promo_new"), admin)
+    async def promo_new(m: Message, command: CommandObject):
+        parts = (command.args or "").split()
+        if len(parts) == 1 and parts[0].isascii() and parts[0].isdecimal():
+            code, raw_percent = None, parts[0]
+        elif len(parts) == 2:
+            code, raw_percent = parts
+        else:
+            return await reply(m, screen(
+                "Создание промокода",
+                "Свой код: <code>/promo_new SALE20 20</code><br/>"
+                "Автокод: <code>/promo_new 20</code><br/><br/>"
+                "<i>Второе число — скидка от 1 до 99%.</i>"), admin_menu(bool(stars)))
+        try:
+            promo = access.create_promo(code, int(raw_percent))
+        except ValueError as exc:
+            return await reply(m, screen(
+                "Промокод не создан", escape(str(exc))), admin_menu(bool(stars)))
+        await reply(m, promo_created_text(promo), promos_menu(access.list_promos()))
+
+    @router.message(Command("promos"), admin)
+    async def promos(m: Message):
+        await reply(m, promos_text(), promos_menu(access.list_promos()))
+
+    @router.message(Command("promo_disable"), admin)
+    async def promo_disable(m: Message, command: CommandObject):
+        code = (command.args or "").strip()
+        changed = bool(code) and access.disable_promo(code)
+        text = (f"Промокод <code>{escape(code.upper())}</code> отключён." if changed else
+                "Промокод не найден или уже отключён.")
+        await reply(m, screen("Промокоды", text), promos_menu(access.list_promos()))
 
     @router.message(Command("settings"), allowed)
     async def settings(m: Message):

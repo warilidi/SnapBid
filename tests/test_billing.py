@@ -2,6 +2,7 @@ import asyncio
 import sqlite3
 import time
 
+import pytest
 from aiohttp import web
 
 from access import Access
@@ -66,6 +67,47 @@ def test_pay_once_extend_expire():
         await billing.check(bot)
         assert access.get(GUEST).min_roi == 0.3
         assert access.get(GUEST).expires_at < time.time() + 31 * 86400
+    asyncio.run(run())
+
+
+def test_promo_discount_is_fixed_in_invoice_and_consumed():
+    async def run():
+        access, api, billing, bot = setup()
+        access.create_promo("SALE20", 20)
+        access.redeem_promo("SALE20", GUEST)
+
+        urls = await asyncio.gather(*(billing.invoice_url(GUEST, "g") for _ in range(2)))
+        assert urls[0] == urls[1] and len(api.created) == 1
+        assert api.created[0]["amount"] == "4.80"
+        assert "SALE20" in api.created[0]["description"]
+        assert billing.db.execute(
+            "SELECT promo_code, amount FROM invoices WHERE invoice_id = 1").fetchone() == \
+            ("SALE20", "4.80")
+
+        api.status[1] = "paid"
+        await billing.check(bot)
+        assert access.get(GUEST) is not None
+        assert access.active_promo(GUEST) is None
+        assert access.db.execute(
+            "SELECT status FROM promo_redemptions WHERE user_id = ?", (GUEST,)).fetchone()[0] == "used"
+        with pytest.raises(ValueError, match="уже активировали"):
+            access.redeem_promo("SALE20", GUEST)
+
+        await billing.invoice_url(GUEST, "g")
+        assert api.created[-1]["amount"] == "6"
+    asyncio.run(run())
+
+
+def test_pending_invoice_is_not_reused_after_promo_changes():
+    async def run():
+        access, api, billing, _ = setup()
+        await billing.invoice_url(GUEST, "g")
+        access.create_promo("SALE20", 20)
+        access.redeem_promo("SALE20", GUEST)
+        await billing.invoice_url(GUEST, "g")
+        assert [invoice["amount"] for invoice in api.created] == ["6", "4.80"]
+        assert billing.db.execute(
+            "SELECT promo_code FROM invoices ORDER BY invoice_id").fetchall() == [(None,), ("SALE20",)]
     asyncio.run(run())
 
 

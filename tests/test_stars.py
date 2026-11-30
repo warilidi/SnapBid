@@ -1,6 +1,7 @@
 import asyncio
 from datetime import datetime
 
+import pytest
 from aiogram import Bot, Dispatcher
 from aiogram.methods import (AnswerCallbackQuery, AnswerPreCheckoutQuery,
                              RefundStarPayment, SendInvoice)
@@ -126,4 +127,62 @@ def test_stars_flow():
         assert access.get(GUEST) is None
         assert access.is_banned(GUEST) and stars.payment("c3")[2] == "refunded"
         assert isinstance(session.calls[0], RefundStarPayment)
+    asyncio.run(run())
+
+
+def test_stars_promo_discount_and_server_validation():
+    async def run():
+        access = Access(Journal(":memory:").db, CFG)
+        stars, session = Stars(access), StarSession()
+        bot, dp = Bot("1:test", session=session), Dispatcher()
+        dp.include_router(build_stars_router(stars))
+        dp.include_router(build_router(access, stars=stars))
+        user = User(id=GUEST, is_bot=False, first_name="g")
+
+        def message(**kw):
+            return Message(message_id=1, date=datetime.now(), from_user=user,
+                           chat=Chat(id=GUEST, type="private"), **kw).as_(bot)
+
+        async def feed(**kw):
+            session.sent.clear()
+            session.calls.clear()
+            await dp.feed_update(bot, Update(update_id=1, **kw))
+
+        access.create_promo("SALE25", 25)
+        access.redeem_promo("SALE25", GUEST)
+        await feed(message=message(text="/start"))
+        assert "300 Stars" in session.sent[0][1] and "SALE25" in session.sent[0][1]
+
+        await feed(callback_query=CallbackQuery(
+            id="1", from_user=user, chat_instance="c", data="stars", message=message(text="x")))
+        invoice = session.calls[-1]
+        assert invoice.prices[0].amount == 300
+        assert invoice.payload == f"sub:{GUEST}:30:SALE25"
+
+        async def precheck(amount, payload):
+            await feed(pre_checkout_query=PreCheckoutQuery(
+                id="p", from_user=user, currency="XTR", total_amount=amount,
+                invoice_payload=payload).as_(bot))
+            return session.calls[-1].ok
+
+        assert await precheck(300, invoice.payload)
+        assert not await precheck(400, invoice.payload)
+        assert not await precheck(1, f"sub:{GUEST}:30:OTHER")
+        assert access.get(GUEST) is None
+
+        await feed(message=message(successful_payment=SuccessfulPayment(
+            currency="XTR", total_amount=300, invoice_payload=invoice.payload,
+            telegram_payment_charge_id="promo-charge", provider_payment_charge_id="")))
+        assert access.get(GUEST) is not None
+        assert stars.payment("promo-charge")[2] == "paid"
+        assert access.active_promo(GUEST) is None
+        assert access.db.execute(
+            "SELECT status FROM promo_redemptions WHERE user_id = ?", (GUEST,)).fetchone()[0] == "used"
+        with pytest.raises(ValueError, match="уже активировали"):
+            access.redeem_promo("SALE25", GUEST)
+
+        await feed(message=message(successful_payment=SuccessfulPayment(
+            currency="XTR", total_amount=300, invoice_payload=invoice.payload,
+            telegram_payment_charge_id="promo-charge", provider_payment_charge_id="")))
+        assert session.sent == []
     asyncio.run(run())

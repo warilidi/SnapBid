@@ -1,5 +1,6 @@
 """Кто имеет доступ к боту и с какими фильтрами."""
 import math
+import re
 import secrets
 import sqlite3
 import time
@@ -44,6 +45,14 @@ class MarketSettings:
     max_float: float | None = None
 
 
+@dataclass(frozen=True)
+class Promo:
+    code: str
+    percent: int
+    uses: int
+    active: bool
+
+
 class Access:
     def __init__(self, db: sqlite3.Connection, cfg: Config) -> None:
         self.db, self.cfg = db, cfg
@@ -54,6 +63,17 @@ class Access:
                 min_price REAL, max_price REAL, paused INTEGER DEFAULT 0)""")
             db.execute("""CREATE TABLE IF NOT EXISTS invites (
                 code TEXT PRIMARY KEY, created REAL, used_by INTEGER)""")
+            db.execute("""CREATE TABLE IF NOT EXISTS promo_codes (
+                code TEXT PRIMARY KEY, percent INTEGER NOT NULL,
+                active INTEGER NOT NULL DEFAULT 1, created REAL NOT NULL)""")
+            db.execute("""CREATE TABLE IF NOT EXISTS promo_redemptions (
+                code TEXT NOT NULL REFERENCES promo_codes(code),
+                user_id INTEGER NOT NULL, status TEXT NOT NULL DEFAULT 'active',
+                created REAL NOT NULL, used REAL,
+                PRIMARY KEY (code, user_id))""")
+            db.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS promo_one_active_per_user "
+                "ON promo_redemptions(user_id) WHERE status = 'active'")
             db.execute("CREATE TABLE IF NOT EXISTS banned (user_id INTEGER PRIMARY KEY)")
             columns = [r[1] for r in db.execute("PRAGMA table_info(users)")]
             if "expires_at" not in columns:  # база от прошлой версии
@@ -154,6 +174,116 @@ class Access:
     def is_banned(self, user_id: int) -> bool:
         return self.db.execute(
             "SELECT 1 FROM banned WHERE user_id = ?", (user_id,)).fetchone() is not None
+
+    @staticmethod
+    def normalize_promo_code(code: str) -> str:
+        code = code.strip().upper()
+        if not re.fullmatch(r"[A-Z0-9][A-Z0-9_-]{3,31}", code):
+            raise ValueError(
+                "Код должен содержать 4–32 символа: латинские буквы, цифры, «_» или «-».")
+        return code
+
+    def create_promo(self, code: str | None, percent: int) -> Promo:
+        if not isinstance(percent, int) or not 1 <= percent <= 99:
+            raise ValueError("Скидка должна быть целым числом от 1 до 99.")
+        if code is None:
+            while True:
+                code = "SNAP-" + secrets.token_hex(3).upper()
+                if not self.db.execute(
+                        "SELECT 1 FROM promo_codes WHERE code = ?", (code,)).fetchone():
+                    break
+        code = self.normalize_promo_code(code)
+        try:
+            with self.db:
+                self.db.execute(
+                    "INSERT INTO promo_codes (code, percent, created) VALUES (?, ?, ?)",
+                    (code, percent, time.time()))
+        except sqlite3.IntegrityError:
+            raise ValueError("Промокод с таким названием уже существует.") from None
+        return Promo(code, percent, 0, True)
+
+    def get_promo(self, code: str) -> Promo | None:
+        try:
+            code = self.normalize_promo_code(code)
+        except ValueError:
+            return None
+        row = self.db.execute(
+            "SELECT p.code, p.percent, p.active, COUNT(r.user_id) "
+            "FROM promo_codes p LEFT JOIN promo_redemptions r ON r.code = p.code "
+            "WHERE p.code = ? GROUP BY p.code", (code,)).fetchone()
+        return Promo(row[0], row[1], row[3], bool(row[2])) if row else None
+
+    def list_promos(self) -> list[Promo]:
+        rows = self.db.execute(
+            "SELECT p.code, p.percent, p.active, COUNT(r.user_id) "
+            "FROM promo_codes p LEFT JOIN promo_redemptions r ON r.code = p.code "
+            "GROUP BY p.code ORDER BY p.created DESC").fetchall()
+        return [Promo(row[0], row[1], row[3], bool(row[2])) for row in rows]
+
+    def disable_promo(self, code: str) -> bool:
+        try:
+            code = self.normalize_promo_code(code)
+        except ValueError:
+            return False
+        with self.db:
+            cur = self.db.execute(
+                "UPDATE promo_codes SET active = 0 WHERE code = ? AND active = 1", (code,))
+        return cur.rowcount == 1
+
+    def pending_promo(self, user_id: int) -> Promo | None:
+        row = self.db.execute(
+            "SELECT p.code, p.percent, p.active, "
+            "(SELECT COUNT(*) FROM promo_redemptions WHERE code = p.code) "
+            "FROM promo_redemptions r JOIN promo_codes p ON p.code = r.code "
+            "WHERE r.user_id = ? AND r.status = 'active'", (user_id,)).fetchone()
+        return Promo(row[0], row[1], row[3], bool(row[2])) if row else None
+
+    def active_promo(self, user_id: int) -> Promo | None:
+        promo = self.pending_promo(user_id)
+        return promo if promo and promo.active else None
+
+    def redeem_promo(self, code: str, user_id: int) -> Promo:
+        if self.is_banned(user_id):
+            raise PermissionError("Доступ заблокирован.")
+        code = self.normalize_promo_code(code)
+        with self.db:
+            row = self.db.execute(
+                "SELECT percent FROM promo_codes WHERE code = ? AND active = 1", (code,)).fetchone()
+            if not row:
+                raise ValueError("Промокод не найден или отключён.")
+            if self.db.execute(
+                    "SELECT 1 FROM promo_redemptions WHERE code = ? AND user_id = ?",
+                    (code, user_id)).fetchone():
+                raise ValueError("Вы уже активировали этот промокод.")
+            if self.db.execute(
+                    "SELECT 1 FROM promo_redemptions WHERE user_id = ? AND status = 'active'",
+                    (user_id,)).fetchone():
+                raise ValueError(
+                    "У вас уже есть активный промокод. Сначала отключите его: /promo_off")
+            try:
+                self.db.execute(
+                    "INSERT INTO promo_redemptions (code, user_id, created) VALUES (?, ?, ?)",
+                    (code, user_id, time.time()))
+            except sqlite3.IntegrityError:
+                raise ValueError("Промокод уже активирован.") from None
+        return Promo(code, row[0], 0, True)
+
+    def cancel_promo(self, user_id: int) -> bool:
+        with self.db:
+            cur = self.db.execute(
+                "UPDATE promo_redemptions SET status = 'cancelled' "
+                "WHERE user_id = ? AND status = 'active'", (user_id,))
+        return cur.rowcount == 1
+
+    def consume_promo(self, user_id: int, code: str | None) -> bool:
+        if not code:
+            return False
+        with self.db:
+            cur = self.db.execute(
+                "UPDATE promo_redemptions SET status = 'used', used = ? "
+                "WHERE user_id = ? AND code = ? AND status = 'active'",
+                (time.time(), user_id, code))
+        return cur.rowcount == 1
 
     def grant(self, user_id: int, name: str, days: int) -> float:
         """Продлевает доступ, но не снимает административную блокировку."""
