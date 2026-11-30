@@ -5,7 +5,7 @@ import msgpack
 import pytest
 
 from config import Config
-from journal import HOLD, Journal
+from journal import DELIVERY_CLAIM_TTL, HOLD, Journal
 from notifier import Notifier, render
 from pricing import PriceBook, evaluate
 
@@ -81,14 +81,56 @@ def test_journal_dedup_and_outcome():
     assert roi == pytest.approx((80 * 0.92 - 80) / 80)
 
 
-def test_journal_batches_delivery_claims_and_preserves_dedup():
+def test_journal_delivery_claims_are_only_deduplicated_after_send():
     journal = Journal(":memory:")
     signal = evaluate(sale(), book(), CFG)
 
-    assert journal.add_deliveries([(1, signal), (2, signal)]) == [1, 2]
-    assert journal.add_deliveries([(1, signal), (3, signal)]) == [3]
-    assert not journal.add_delivery(1, signal)
-    assert journal.db.execute("SELECT COUNT(*) FROM signal_deliveries").fetchone()[0] == 3
+    assert journal.claim_deliveries([(1, signal), (2, signal)]) == [1, 2]
+    assert journal.claim_deliveries([(1, signal), (3, signal)]) == [3]
+    assert journal.db.execute("SELECT COUNT(*) FROM signal_deliveries").fetchone()[0] == 0
+    assert journal.db.execute("SELECT COUNT(*) FROM signal_delivery_claims").fetchone()[0] == 3
+
+    journal.settle_deliveries([(1, signal), (2, signal)], True)
+    assert journal.db.execute("SELECT COUNT(*) FROM signal_deliveries").fetchone()[0] == 2
+    assert journal.claim_deliveries([(1, signal), (4, signal)]) == [4]
+
+    journal.settle_deliveries([(3, signal)], False)
+    assert journal.claim_deliveries([(3, signal)]) == [3]
+
+
+def test_journal_market_claim_releases_cooldown_after_failure():
+    journal = Journal(":memory:")
+    assert journal.claim_market_deliveries(
+        "csfloat", "1", 10, [1], cooldown=600, now=1000) == [1]
+    assert journal.db.execute(
+        "SELECT last_claimed FROM market_alert_cooldown WHERE user_id = 1"
+    ).fetchone()[0] == 1000
+    assert journal.claim_market_deliveries(
+        "csfloat", "2", 10, [1], cooldown=600, now=1001) == []
+
+    journal.settle_market_deliveries("csfloat", "1", 10, [1], False)
+    assert journal.db.execute(
+        "SELECT COUNT(*) FROM market_alert_cooldown").fetchone()[0] == 0
+    assert journal.claim_market_deliveries(
+        "csfloat", "2", 10, [1], cooldown=600, now=1001) == [1]
+
+    journal.settle_market_deliveries("csfloat", "2", 10, [1], True)
+    assert journal.db.execute("SELECT COUNT(*) FROM market_deliveries").fetchone()[0] == 1
+    assert journal.claim_market_deliveries(
+        "csfloat", "3", 10, [1], cooldown=600, now=1002) == []
+
+
+def test_journal_reclaims_stale_market_claim_and_restores_cooldown():
+    journal = Journal(":memory:")
+    assert journal.claim_market_deliveries(
+        "csfloat", "1", 10, [1], cooldown=600, now=1000) == [1]
+    assert journal.claim_market_deliveries(
+        "csfloat", "2", 10, [1], cooldown=600,
+        now=1000 + DELIVERY_CLAIM_TTL + 1) == [1]
+    assert journal.db.execute(
+        "SELECT COUNT(*) FROM market_delivery_claims").fetchone()[0] == 1
+    assert journal.db.execute(
+        "SELECT listing_id FROM market_delivery_claims").fetchone()[0] == "2"
 
 
 def test_journal_migrates_existing_signals_table(tmp_path):

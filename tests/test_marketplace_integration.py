@@ -404,7 +404,7 @@ def test_main_starts_both_market_monitors(monkeypatch):
                 self.session = Session()
 
         class Notifier:
-            def __init__(self, *args):
+            def __init__(self, *args, **kwargs):
                 pass
 
             async def close(self):
@@ -454,7 +454,12 @@ def test_alert_limit_is_per_marketplace_and_user_and_missing_links_are_skipped(m
     def deliver(signal):
         reference = (csfloat_history() if signal.provider.lower() == "csfloat"
                      else reference_book())
+        sent_before = len(notifier.sent)
         handle_marketplace_listing(signal, journal, notifier, access, stats, reference)
+        for user_id, delivered in notifier.sent[sent_before:]:
+            journal.settle_market_deliveries(
+                delivered.provider.lower(), delivered.listing_id,
+                delivered.price, [user_id], True)
 
     deliver(MarketplaceSignal("CSFloat", "1", "AK", 10, "USD"))
     assert not notifier.sent
@@ -593,7 +598,7 @@ def test_telegram_worker_only_sends_confirmed_listing(monkeypatch):
             Config(admin_id=ADMIN, csfloat_api_key="test-key"))
         notifier = Notifier(bot, access, pause=0)
 
-        async def verify(signal, api_key):
+        async def verify(signal, api_key, **kwargs):
             assert api_key == "test-key"
             return signal.listing_id == "22"
 
@@ -619,7 +624,7 @@ def test_csfloat_priced_signal_reaches_telegram_with_native_source(monkeypatch):
             Config(admin_id=ADMIN, csfloat_api_key="test-key"))
         notifier = Notifier(bot, access, pause=0)
 
-        async def verify(signal, api_key):
+        async def verify(signal, api_key, **kwargs):
             assert api_key == "test-key"
             assert signal.fair == 25
             return True
@@ -642,14 +647,17 @@ def test_csfloat_priced_signal_reaches_telegram_with_native_source(monkeypatch):
     asyncio.run(run())
 
 
-def test_csfloat_confirmation_uses_api_instead_of_spa_html(monkeypatch):
+@pytest.mark.parametrize(("confirmed_price", "expected"), [(10, True), (10.01, False)])
+def test_csfloat_confirmation_uses_api_and_checks_current_price(
+    monkeypatch, confirmed_price, expected,
+):
     signal = MarketplaceSignal(
         "CSFloat", "123", "AK", 10, "USD",
         url="https://csfloat.com/item/123?id=123")
 
     async def listing(self, session, listing_id):
         assert listing_id == "123"
-        return CSFloatListing("123", "AK", 10, None, signal.url)
+        return CSFloatListing("123", "AK", confirmed_price, None, signal.url)
 
     monkeypatch.setattr("notifier.CSFloatClient.listing", listing)
-    assert asyncio.run(confirms_listing(signal, "secret"))
+    assert asyncio.run(confirms_listing(signal, "secret")) is expected

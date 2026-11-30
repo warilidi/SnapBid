@@ -99,10 +99,10 @@ def handle_event(event: dict, book: PriceBook, journal: Journal, notifier: Notif
                     result = "подошли, но сигналы на паузе"
             if found:
                 is_new_signal = journal.add(found)
-                claimed_users = set(journal.add_deliveries(matches))
+                claimed_users = set(journal.claim_deliveries(matches))
                 for user_id, signal in matches:
-                    if user_id in claimed_users:
-                        notifier.push(user_id, signal)
+                    if user_id in claimed_users and notifier.push(user_id, signal) is False:
+                        journal.settle_deliveries([(user_id, signal)], False)
                 if not is_new_signal:
                     result = "повторы"
             stats.add(result)
@@ -175,13 +175,15 @@ def _deliver_marketplace_signal(
     if not matches:
         stats.add(f"{signal.provider}: нет получателей")
         return
-    claimed_users = set(journal.add_market_deliveries(
+    claimed_users = set(journal.claim_market_deliveries(
         provider, signal.listing_id, signal.price, matches,
         cooldown=MARKET_ALERT_INTERVAL if limited else 0))
     if claimed_users:
         journal.add_market_signal(provider, signal.listing_id, signal.price)
     for user_id in claimed_users:
-        notifier.push(user_id, signal)
+        if notifier.push(user_id, signal) is False:
+            journal.settle_market_deliveries(
+                provider, signal.listing_id, signal.price, [user_id], False)
     stats.add(
         f"{signal.provider}: подошёл" if claimed_users
         else f"{signal.provider}: повтор или лимит")
@@ -578,7 +580,7 @@ async def main() -> None:
         cfg.token,
         default_options=DefaultBotProperties(parse_mode=ParseMode.HTML),
     )
-    notifier = Notifier(bot, access)
+    notifier = Notifier(bot, access, journal=journal, stats=stats)
     dispatcher = Dispatcher()
     billing = None
     if cfg.crypto_token:

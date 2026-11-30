@@ -11,9 +11,12 @@ class Stats:
         self.lots = 0
         self.results: Counter[str] = Counter()
 
+    def count(self, result: str, amount: int = 1) -> None:
+        self.results[result] += amount
+
     def add(self, result: str) -> None:
         self.lots += 1
-        self.results[result] += 1
+        self.count(result)
 
     def uptime(self) -> str:
         minutes = max(0, int(self._clock() - self._started_at) // 60)

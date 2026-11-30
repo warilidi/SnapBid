@@ -169,7 +169,7 @@ def test_dmarket_filters_and_delivery_are_isolated_per_user():
             journal, notifier, access, stats)
         assert [user_id for user_id, _ in notifier.sent] == [ADMIN]
         assert journal.db.execute(
-            "SELECT COUNT(*) FROM market_deliveries WHERE user_id = ?", (GUEST,)
+            "SELECT COUNT(*) FROM market_delivery_claims WHERE user_id = ?", (GUEST,)
         ).fetchone()[0] == 1
 
     asyncio.run(run())
