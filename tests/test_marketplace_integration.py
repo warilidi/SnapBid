@@ -172,8 +172,9 @@ def test_csfloat_monitor_waits_between_successful_scans(monkeypatch):
             def __init__(self, api_key):
                 assert api_key == "test-key"
 
-            async def listings(self, session, low, high, *, max_pages, sort_by):
-                calls.append((sort_by, max_pages))
+            async def listings(self, session, low, high, *, max_pages, sort_by,
+                               min_float=None, max_float=None):
+                calls.append((sort_by, max_pages, min_float, max_float))
                 if False:
                     yield None
 
@@ -189,9 +190,55 @@ def test_csfloat_monitor_waits_between_successful_scans(monkeypatch):
         with pytest.raises(asyncio.CancelledError):
             await main.monitor_csfloat(
                 journal, CaptureNotifier(), access, Stats(), CSFloatPriceBook())
-        assert calls == [("most_recent", main.CSFLOAT_SCAN_PAGES),
-                         ("best_deal", main.CSFLOAT_SCAN_PAGES),
+        assert calls == [("most_recent", main.CSFLOAT_SCAN_PAGES, None, None),
+                         ("best_deal", main.CSFLOAT_SCAN_PAGES, None, None),
                          main.CSFLOAT_SCAN_INTERVAL]
+        journal.db.close()
+
+    asyncio.run(run())
+
+
+def test_csfloat_search_rotates_secondary_sorts():
+    assert [main.csfloat_search_sorts(i)[1] for i in range(5)] == [
+        "best_deal", "highest_discount", "lowest_price", "expires_soon", "best_deal",
+    ]
+
+
+def test_csfloat_monitor_separates_rate_limit_from_api_errors(monkeypatch):
+    async def run():
+        class Session:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return None
+
+        calls = []
+
+        class Client:
+            def __init__(self, api_key):
+                assert api_key == "test-key"
+
+            async def listings(self, session, low, high, *, max_pages, sort_by,
+                               min_float=None, max_float=None):
+                raise main.CSFloatRateLimitError("limited", retry_after=420)
+                yield
+
+        async def sleep(delay):
+            calls.append(delay)
+            raise asyncio.CancelledError
+
+        monkeypatch.setattr(main.aiohttp, "ClientSession", lambda **kwargs: Session())
+        monkeypatch.setattr(main, "CSFloatClient", Client)
+        monkeypatch.setattr(main.asyncio, "sleep", sleep)
+        journal, access, _, _, _, _ = setup(
+            Config(admin_id=ADMIN, csfloat_api_key="test-key"))
+        stats = Stats()
+        with pytest.raises(asyncio.CancelledError):
+            await main.monitor_csfloat(
+                journal, CaptureNotifier(), access, stats, CSFloatPriceBook())
+        assert stats.results == {"CSFloat: лимит API": 1}
+        assert calls == [420]
         journal.db.close()
 
     asyncio.run(run())
@@ -208,15 +255,22 @@ def test_csfloat_monitor_loads_native_history_before_delivery(monkeypatch):
 
         listing = CSFloatListing(
             "1", "AK", 20, .15, "https://csfloat.com/item/1?id=1", paint_index=1)
-        history_calls = []
+        outside_price = CSFloatListing(
+            "2", "AK", 40, .15, "https://csfloat.com/item/2?id=2", paint_index=1)
+        outside_float = CSFloatListing(
+            "3", "AK", 20, .3, "https://csfloat.com/item/3?id=3", paint_index=1)
+        history_calls, api_calls = [], []
 
         class Client:
             def __init__(self, api_key):
                 assert api_key == "test-key"
 
-            async def listings(self, session, low, high, *, max_pages, sort_by):
-                if sort_by == "most_recent":
-                    yield listing
+            async def listings(self, session, low, high, *, max_pages, sort_by,
+                               min_float=None, max_float=None):
+                api_calls.append((low, high, min_float, max_float))
+                yield listing
+                yield outside_price
+                yield outside_float
 
         class Book:
             async def get(self, client, session, name, paint_index):
@@ -231,12 +285,16 @@ def test_csfloat_monitor_loads_native_history_before_delivery(monkeypatch):
         monkeypatch.setattr(main.asyncio, "sleep", sleep)
         journal, access, _, _, _, _ = setup(
             Config(admin_id=ADMIN, csfloat_api_key="test-key"))
+        access.set_market_price(ADMIN, "csfloat", 10, 30)
+        access.set_market_float(ADMIN, "csfloat", .1, .2)
         journal.complete_market_baseline("csfloat")
-        notifier = CaptureNotifier()
+        notifier, stats = CaptureNotifier(), Stats()
         with pytest.raises(asyncio.CancelledError):
-            await main.monitor_csfloat(journal, notifier, access, Stats(), Book())
+            await main.monitor_csfloat(journal, notifier, access, stats, Book())
         assert history_calls == [("Client", "AK", 1)]
+        assert api_calls == [(10, 30, .1, .2), (10, 30, .1, .2)]
         assert [(s.listing_id, s.fair) for _, s in notifier.sent] == [("1", 25)]
+        assert stats.results["CSFloat: вне фильтров пользователей"] == 2
         journal.db.close()
     asyncio.run(run())
 

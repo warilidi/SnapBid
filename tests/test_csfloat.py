@@ -5,8 +5,9 @@ import pytest
 
 import csfloat
 from csfloat import (
-    CSFloatClient, CSFloatListing, CSFloatPriceBook, CSFloatRateLimitError,
-    CSFloatSale, CSFloatStats, parse_listing, parse_sales, summarize_sales,
+    CSFloatAPIError, CSFloatClient, CSFloatListing, CSFloatPriceBook,
+    CSFloatRateLimitError, CSFloatSale, CSFloatStats, parse_listing, parse_sales,
+    summarize_sales,
 )
 
 
@@ -51,7 +52,8 @@ def test_csfloat_uses_authorization_and_parses_prices_in_cents():
         ]})
         listings = [
             listing async for listing in
-            CSFloatClient("secret").listings(session, 1, 50)
+            CSFloatClient("secret").listings(
+                session, 1, 50, min_float=0.1, max_float=0.2)
         ]
         assert listings == [
             CSFloatListing(
@@ -62,6 +64,8 @@ def test_csfloat_uses_authorization_and_parses_prices_in_cents():
         assert url == "https://csfloat.com/api/v1/listings"
         assert request["headers"] == {"Authorization": "secret"}
         assert request["params"]["min_price"] == "100"
+        assert request["params"]["min_float"] == "0.1"
+        assert request["params"]["max_float"] == "0.2"
 
     asyncio.run(run())
 
@@ -166,6 +170,64 @@ def test_csfloat_listings_filter_state_type_and_parse_phase():
         assert listings == [CSFloatListing(
             "doppler", "★ Knife | Doppler", 0.99, 0.01,
             "https://csfloat.com/item/doppler?id=doppler", "Phase 2")]
+
+    asyncio.run(run())
+
+
+def test_csfloat_listings_skip_malformed_rows(caplog):
+    async def run():
+        session = Session({"data": [
+            None,
+            item("bad-price", price=0),
+            item("ok"),
+        ]})
+        listings = [
+            listing async for listing in
+            CSFloatClient("secret").listings(session, 1, 50)
+        ]
+        assert [listing.listing_id for listing in listings] == ["ok"]
+        assert "Skipping invalid CSFloat listing" in caplog.text
+
+    asyncio.run(run())
+
+
+def test_csfloat_listings_honor_rate_limit_headers():
+    async def run():
+        class RateLimitSession:
+            def __init__(self):
+                self.requests = 0
+
+            def get(self, url, **kwargs):
+                self.requests += 1
+                return Response(
+                    {"data": [item("1")], "cursor": "next"},
+                    headers={
+                        "X-RateLimit-Remaining": "0",
+                        "X-RateLimit-Reset": str(csfloat.time.time() + 120),
+                    })
+
+        session = RateLimitSession()
+        with pytest.raises(CSFloatRateLimitError) as error:
+            [listing async for listing in
+             CSFloatClient("secret").listings(session, 1, 50)]
+        assert 0 < error.value.retry_after <= 120
+        assert session.requests == 1
+
+    asyncio.run(run())
+
+
+def test_csfloat_listings_report_rate_limit_and_http_errors():
+    async def run():
+        client = CSFloatClient("secret")
+        with pytest.raises(CSFloatRateLimitError) as error:
+            [listing async for listing in client.listings(
+                Session({}, status=429, headers={"Retry-After": "120"}), 1, 50)]
+        assert error.value.retry_after == 120
+
+        with pytest.raises(CSFloatAPIError) as error:
+            [listing async for listing in CSFloatClient("secret").listings(
+                Session({}, status=503), 1, 50)]
+        assert error.value.status == 503
 
     asyncio.run(run())
 
