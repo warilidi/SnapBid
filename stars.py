@@ -111,18 +111,18 @@ class Stars:
     def terms(self) -> str:
         c = self.cfg
         body = (
-            f"<b>01 · Доступ</b><br/>"
+            f"<b>01 · Доступ</b>\n"
             f"{c.sub_days} дн. доступа к сигналам о лотах CS2 на Skinport, BitSkins "
-            f"и CSFloat. Автопродления нет.<br/><br/>"
-            f"<b>02 · Расчётная прибыль</b><br/>"
+            f"и CSFloat. Автопродления нет.\n\n"
+            f"<b>02 · Расчётная прибыль</b>\n"
             f"Прибыль в сигналах расчётная и не гарантирована. Цена может упасть, "
-            f"лот могут купить раньше. Решение о покупке принимаете вы.<br/><br/>"
-            f"<b>03 · Роль бота</b><br/>"
-            f"Бот ничего не покупает и не продаёт за вас.<br/><br/>"
-            f"<b>04 · Наличие сигналов</b><br/>"
+            f"лот могут купить раньше. Решение о покупке принимаете вы.\n\n"
+            f"<b>03 · Роль бота</b>\n"
+            f"Бот ничего не покупает и не продаёт за вас.\n\n"
+            f"<b>04 · Наличие сигналов</b>\n"
             f"Количество сигналов зависит от рынка и ваших фильтров. "
-            f"Возможны перерывы в работе.<br/><br/>"
-            f"<b>05 · Поддержка</b><br/>"
+            f"Возможны перерывы в работе.\n\n"
+            f"<b>05 · Поддержка</b>\n"
             f"Вопросы и возвраты: <code>/paysupport</code>. Поддержка Telegram и "
             f"поддержка ботов с покупками в этом боте не помогают.")
         return screen("Условия подписки", body, "Пожалуйста, прочитайте перед оплатой")
@@ -203,20 +203,20 @@ def build_stars_router(stars: Stars, crypto: bool = False) -> Router:
                 note = "Подписка не выдана. Администратор проверит возврат."
             admin_note = (
                 screen("Платёж без выдачи доступа",
-                       f"{field('ID', uid)}<br/>{field('Платёж', charge)}<br/>"
-                       f"{field('Статус', note)}<br/><br/>"
+                       f"{field('ID', uid)}\n{field('Платёж', charge)}\n"
+                       f"{field('Статус', note)}\n\n"
                        f"<code>/refund {escape(charge)}</code>"))
         else:
             note = screen(
                 "Оплата получена",
-                f"{field('Доступ до', date(result))}<br/><br/>"
+                f"{field('Доступ до', date(result))}\n\n"
                 "<i>Настройте площадки и фильтры командой /start.</i>",
                 "Подписка активна")
             admin_note = screen(
                 "Новый платёж Stars",
-                f"{field('Сумма', f'{p.total_amount} Stars')}<br/>"
-                f"{field('Пользователь', f'{uid} · {m.from_user.full_name}')}<br/>"
-                f"{field('Платёж', charge)}<br/><br/>"
+                f"{field('Сумма', f'{p.total_amount} Stars')}\n"
+                f"{field('Пользователь', f'{uid} · {m.from_user.full_name}')}\n"
+                f"{field('Платёж', charge)}\n\n"
                 f"<code>/refund {escape(charge)}</code>")
         await m.answer(note, parse_mode="HTML", link_preview_options=PREVIEW_OFF)
         await m.bot.send_message(
@@ -300,7 +300,7 @@ def build_stars_router(stars: Stars, crypto: bool = False) -> Router:
         stars.mark_refunded(charge)
         await m.answer(screen(
             "Stars возвращены",
-            f"{field('ID', row[0])}<br/>{field('Платёж', charge)}<br/><br/>"
+            f"{field('ID', row[0])}\n{field('Платёж', charge)}\n\n"
             "<i>Оплаченные дни доступа списаны.</i>"),
             parse_mode="HTML", link_preview_options=PREVIEW_OFF)
 

@@ -1,10 +1,12 @@
 import asyncio
 import sqlite3
 from datetime import datetime
+from html.parser import HTMLParser
 
 import pytest
 from aiogram import Bot, Dispatcher
 from aiogram.client.session.base import BaseSession
+from aiogram.exceptions import TelegramBadRequest
 from aiogram.methods import AnswerCallbackQuery, EditMessageText, GetMe, SendMessage
 from aiogram.types import CallbackQuery, Chat, Message, Update, User
 
@@ -14,11 +16,42 @@ from handlers import build_router
 from journal import Journal
 from main import handle_event
 from notifier import Notifier
+from stars import Stars, build_stars_router
 from stats import Stats
 from test_bot import book, sale
 
 ADMIN, GUEST, STRANGER = 1354713977, 222, 333
 CFG = Config(admin_id=ADMIN, sub_days=30, sales_contact="", stars_price=0)
+
+
+class TelegramHTMLParser(HTMLParser):
+    allowed = {
+        "b", "strong", "i", "em", "u", "ins", "s", "strike", "del", "span", "a",
+        "tg-spoiler", "tg-emoji", "tg-time", "code", "pre", "blockquote",
+    }
+
+    def __init__(self):
+        super().__init__()
+        self.stack = []
+
+    def handle_starttag(self, tag, attrs):
+        assert tag in self.allowed, f"Unsupported Telegram HTML tag: {tag}"
+        self.stack.append(tag)
+
+    def handle_startendtag(self, tag, attrs):
+        self.handle_starttag(tag, attrs)
+        self.handle_endtag(tag)
+
+    def handle_endtag(self, tag):
+        assert self.stack and self.stack[-1] == tag, f"Invalid Telegram HTML nesting: {tag}"
+        self.stack.pop()
+
+
+def assert_telegram_html(text: str) -> None:
+    parser = TelegramHTMLParser()
+    parser.feed(text)
+    parser.close()
+    assert not parser.stack, "Unclosed Telegram HTML tag"
 
 
 class FakeSession(BaseSession):
@@ -30,6 +63,10 @@ class FakeSession(BaseSession):
         self.markups = []
         self.answers = []
 
+    def validate_text(self, method):
+        if getattr(method, "parse_mode", None) == "HTML":
+            assert_telegram_html(method.text)
+
     async def make_request(self, bot, method, timeout=None):
         if isinstance(method, GetMe):
             return User(id=1, is_bot=True, first_name="b", username="test_bot")
@@ -37,11 +74,13 @@ class FakeSession(BaseSession):
             self.answers.append(method.text)
             return True
         if isinstance(method, EditMessageText):
+            self.validate_text(method)
             self.edits.append((method.chat_id, method.message_id, method.text))
             self.sent.append((method.chat_id, method.text))
             self.markups.append(method.reply_markup)
             return None
         assert isinstance(method, SendMessage)
+        self.validate_text(method)
         self.sent.append((method.chat_id, method.text))
         self.markups.append(method.reply_markup)
         return None
@@ -53,13 +92,16 @@ class FakeSession(BaseSession):
         pass
 
 
-def setup(cfg=CFG, stats=None):
+def setup(cfg=CFG, stats=None, with_stars=False):
     journal = Journal(":memory:")
     access = Access(journal.db, cfg)
+    stars = Stars(access) if with_stars else None
     session = FakeSession()
     bot = Bot("1:test", session=session)
     dp = Dispatcher()
-    dp.include_router(build_router(access, stats=stats))
+    if stars:
+        dp.include_router(build_stars_router(stars))
+    dp.include_router(build_router(access, stats=stats, stars=stars))
 
     async def say(uid, text, chat_type="private"):
         session.sent.clear()
@@ -461,4 +503,68 @@ def test_inline_navigation_authorization_and_repeated_actions():
         await tap(STRANGER, "not-a-real-callback", with_message=False)
         assert session.sent == []
         assert session.answers[-1] == "Кнопка устарела. Нажмите /start."
+    asyncio.run(run())
+
+
+def test_telegram_html_rejects_line_break_tag():
+    with pytest.raises(AssertionError, match="Unsupported Telegram HTML tag: br"):
+        assert_telegram_html("Строка 1<br/>Строка 2")
+    assert_telegram_html("<b>Жирный</b> и <code>/command</code>\nНовая строка")
+
+
+def test_every_admin_panel_button_responds():
+    async def run():
+        cfg = Config(admin_id=ADMIN, sub_days=30, sales_contact="", stars_price=400)
+        _, access, _, session, say, tap = setup(cfg, with_stars=True)
+
+        async def tap_admin(data, expected):
+            before = len(session.edits)
+            sent = await tap(ADMIN, data)
+            assert len(session.edits) == before + 1
+            assert expected in sent[-1][1]
+            assert "Кнопка устарела" not in (session.answers[-1] or "")
+
+        await tap_admin("menu:admin", "Админ-панель")
+        callbacks = {
+            button.callback_data for row in session.markups[-1].inline_keyboard
+            for button in row}
+        assert callbacks == {
+            "admin:users", "admin:invite", "admin:usage:sub", "admin:usage:revoke",
+            "admin:usage:refund", "admin:promos", "menu:home"}
+
+        await tap_admin("admin:users", "Участники")
+        await tap_admin("admin:invite", "Приглашение создано")
+        await tap_admin("admin:usage:sub", "Выдача доступа")
+        await tap_admin("admin:usage:revoke", "Отзыв доступа")
+        await tap_admin("admin:usage:refund", "Возврат Stars")
+        await tap_admin("admin:promos", "Промокоды")
+        await tap_admin("admin:promo:new", "Создание промокода")
+
+        await say(ADMIN, "/promo_new SALE20 20")
+        await tap_admin("admin:promos", "SALE20")
+        disable = next(
+            button.callback_data for row in session.markups[-1].inline_keyboard
+            for button in row if button.callback_data.startswith("admin:promo:disable:"))
+        await tap_admin(disable, "отключён")
+        assert not access.get_promo("SALE20").active
+
+        await tap_admin("menu:admin", "Админ-панель")
+        await tap_admin("menu:home", "Главное меню")
+    asyncio.run(run())
+
+
+def test_admin_button_sends_new_screen_when_old_message_cannot_be_edited():
+    async def run():
+        _, _, _, session, _, tap = setup()
+        original = session.make_request
+
+        async def reject_edit(bot, method, timeout=None):
+            if isinstance(method, EditMessageText):
+                raise TelegramBadRequest(method=method, message="message can't be edited")
+            return await original(bot, method, timeout)
+
+        session.make_request = reject_edit
+        sent = await tap(ADMIN, "admin:users")
+        assert "Участники" in sent[-1][1]
+        assert session.answers[-1] is None
     asyncio.run(run())

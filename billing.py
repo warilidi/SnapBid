@@ -159,7 +159,7 @@ class Billing:
                 "Требуется проверка администратором")
             admin_text = screen(
                 "Платёж заблокированного пользователя",
-                f"{field('ID', user_id)}<br/>{field('Счёт', invoice_id)}<br/><br/>"
+                f"{field('ID', user_id)}\n{field('Счёт', invoice_id)}\n\n"
                 "<i>Проверьте возврат и свяжитесь с пользователем.</i>")
         elif expires == float("inf"):
             user_text = screen(
@@ -168,16 +168,16 @@ class Billing:
                 "Администратор проверит возврат")
             admin_text = screen(
                 "Лишняя оплата",
-                f"{field('ID', user_id)}<br/>{field('Счёт', invoice_id)}")
+                f"{field('ID', user_id)}\n{field('Счёт', invoice_id)}")
         else:
             user_text = screen(
                 "Оплата получена",
-                f"{field('Доступ до', date(expires))}<br/><br/>"
+                f"{field('Доступ до', date(expires))}\n\n"
                 "<i>Откройте /start, чтобы настроить сигналы.</i>",
                 "Подписка активна")
             admin_text = screen(
                 "Новый платёж Crypto Bot",
-                f"{field('ID', user_id)}<br/>{field('Счёт', invoice_id)}")
+                f"{field('ID', user_id)}\n{field('Счёт', invoice_id)}")
         for chat, text in ((user_id, user_text), (self.cfg.admin_id, admin_text)):
             try:
                 await bot.send_message(

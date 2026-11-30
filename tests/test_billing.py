@@ -8,7 +8,7 @@ from aiohttp import web
 from access import Access
 from billing import Billing, CryptoPay
 from config import Config
-from test_access import ADMIN, GUEST
+from test_access import ADMIN, GUEST, assert_telegram_html
 
 CFG = Config(admin_id=ADMIN, sub_days=30, crypto_token="t")
 
@@ -32,6 +32,8 @@ class FakeBot:
         self.sent = []
 
     async def send_message(self, chat, text, **kw):
+        if kw.get("parse_mode") == "HTML":
+            assert_telegram_html(text)
         self.sent.append((chat, text))
 
 
